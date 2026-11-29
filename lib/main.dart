@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:developer';
 
 import 'package:firebase_core/firebase_core.dart';
@@ -10,6 +11,7 @@ import 'package:intl/date_symbol_data_local.dart';
 import 'package:overlay_support/overlay_support.dart';
 
 // Core Imports
+import 'core/network/api_client.dart';
 import 'core/notifications/notification_service.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
@@ -30,7 +32,7 @@ Future<void> main() async {
     DeviceOrientation.portraitDown,
   ]);
 
-  // 2. Initialize Firebase & Background FCM Handler safely
+  // 2. Initialize Firebase & single Background FCM Handler safely
   try {
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
@@ -48,13 +50,15 @@ Future<void> main() async {
     log('⚠️ DateFormatter initialization error: $e');
   }
 
-  // 4. Create top-level Riverpod ProviderContainer
+  // 4. Create top-level Riverpod ProviderContainer & bind global 401 handler
+  // before any startup HTTP calls run
   final container = ProviderContainer();
+  container.read(onUnauthorizedProvider.notifier).state = () {
+    unawaited(container.read(authControllerProvider).clearSession());
+  };
 
-  // 5. Pre-load Auth State (prevents login/home route flicker on startup)
-  await container.read(authControllerProvider).checkInitialAuth();
-
-  // 6. Initialize Push Notifications & Local Notification Channels
+  // 5. Initialize Push Notifications channels & persistent Socket listeners FIRST
+  // so checkInitialAuth() connects into ready handlers
   try {
     final notificationService = container.read(notificationServiceProvider);
     await notificationService.initialize();
@@ -62,11 +66,18 @@ Future<void> main() async {
     log('⚠️ NotificationService initialization error: $e');
   }
 
-  // 7. Run the App wrapped in OverlaySupport.global for in-app chat banners
+  // 6. Pre-load Auth State safely (prevents splash hang if storage/API throws)
+  try {
+    await container.read(authControllerProvider).checkInitialAuth();
+  } catch (e) {
+    log('⚠️ checkInitialAuth error: $e');
+  }
+
+  // 7. Run the App wrapped in OverlaySupport.global for in-app banners
   runApp(
     UncontrolledProviderScope(
       container: container,
-      child: OverlaySupport.global(child: const KlincitiWorkerApp()),
+      child: const OverlaySupport.global(child: KlincitiWorkerApp()),
     ),
   );
 }

@@ -1,4 +1,4 @@
-package com.klinciti.app
+package com.klinciti.worker
 
 import io.flutter.embedding.android.FlutterActivity
 

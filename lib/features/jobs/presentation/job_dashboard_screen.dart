@@ -4,12 +4,21 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
 import '../../../shared/widgets/global_error_widget.dart';
 import '../providers/job_provider.dart';
-import '../../../core/router/route_names.dart';
 
 class JobDashboardScreen extends ConsumerWidget {
   const JobDashboardScreen({super.key});
+
+  Future<void> _safeRefresh(WidgetRef ref) async {
+    ref.invalidate(jobStatsProvider);
+    try {
+      await ref.read(jobStatsProvider.future);
+    } catch (_) {
+      // Error UI is rendered by statsAsync.when
+    }
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -20,35 +29,60 @@ class JobDashboardScreen extends ConsumerWidget {
       appBar: AppBar(
         title: const Text(
           'Мои задания',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontWeight: FontWeight.bold,
             color: Color(0xFF0F172A),
           ),
         ),
         backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
         elevation: 0,
         automaticallyImplyLeading: false,
         actions: [
           IconButton(
-            icon: const Icon(LucideIcons.refresh_cw, size: 20),
+            icon: const Icon(
+              LucideIcons.wallet,
+              size: 20,
+              color: Color(0xFF0F172A),
+            ),
+            tooltip: 'Кошелек и комиссии',
+            onPressed: () => context.push(AppRoutes.workerWallet),
+          ),
+          IconButton(
+            icon: const Icon(
+              LucideIcons.refresh_cw,
+              size: 20,
+              color: Color(0xFF0F172A),
+            ),
             tooltip: 'Обновить',
-            onPressed: () => ref.invalidate(jobStatsProvider),
+            onPressed: () => _safeRefresh(ref),
           ),
         ],
       ),
       body: RefreshIndicator(
-        onRefresh: () => ref.refresh(jobStatsProvider.future),
+        color: const Color(0xFF0F172A),
+        onRefresh: () => _safeRefresh(ref),
         child: statsAsync.when(
           loading: () => const Center(child: CircularProgressIndicator()),
-          error: (err, _) => GlobalErrorWidget(
-            message: ApiException.fromDioException(err).message,
-            onRetry: () => ref.refresh(jobStatsProvider.future),
+          error: (err, _) => LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                child: GlobalErrorWidget(
+                  message: ApiException.fromDioException(err).message,
+                  onRetry: () => _safeRefresh(ref),
+                ),
+              ),
+            ),
           ),
           data: (stats) {
             return ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(20, 20, 20, 110),
               children: [
-                // Summary Banner for Completed vs Pending Payouts
                 Container(
                   padding: const EdgeInsets.all(20),
                   margin: const EdgeInsets.only(bottom: 24),
@@ -100,7 +134,6 @@ class JobDashboardScreen extends ConsumerWidget {
                 ),
                 const SizedBox(height: 14),
 
-                // 1. Incoming Requests (Backend status: ACCEPTED)
                 _StatCard(
                   title: 'Входящие запросы',
                   subtitle: 'Назначены вам и ждут подтверждения',
@@ -112,8 +145,6 @@ class JobDashboardScreen extends ConsumerWidget {
                   onTap: () =>
                       context.push('${AppRoutes.jobList}?status=ACCEPTED'),
                 ),
-
-                // 2. Ongoing Jobs (Backend status: ONGOING)
                 _StatCard(
                   title: 'В работе (Активные)',
                   subtitle: 'Текущие выполняемые заказы',
@@ -124,8 +155,6 @@ class JobDashboardScreen extends ConsumerWidget {
                   onTap: () =>
                       context.push('${AppRoutes.jobList}?status=ONGOING'),
                 ),
-
-                // 3. Completed Jobs (Backend status: COMPLETED)
                 _StatCard(
                   title: 'Выполненные',
                   subtitle: 'Все успешно завершенные заказы',
@@ -136,8 +165,6 @@ class JobDashboardScreen extends ConsumerWidget {
                   onTap: () =>
                       context.push('${AppRoutes.jobList}?status=COMPLETED'),
                 ),
-
-                // 4. Disputed Jobs (Backend status: DISPUTED)
                 _StatCard(
                   title: 'Спорные ситуации',
                   subtitle: 'Заказы на рассмотрении у модератора',
@@ -148,8 +175,6 @@ class JobDashboardScreen extends ConsumerWidget {
                   onTap: () =>
                       context.push('${AppRoutes.jobList}?status=DISPUTED'),
                 ),
-
-                // 5. Rejected / Refused Jobs (Backend status: REFUSED)
                 _StatCard(
                   title: 'Отклоненные',
                   subtitle: 'Непринятые или возвращенные заказы',
@@ -160,8 +185,6 @@ class JobDashboardScreen extends ConsumerWidget {
                   onTap: () =>
                       context.push('${AppRoutes.jobList}?status=REFUSED'),
                 ),
-
-                // 6. Cancelled Jobs (Backend status: CANCELLED)
                 _StatCard(
                   title: 'Отмененные клиентом',
                   subtitle: 'Заявки, снятые заказчиком',
@@ -205,6 +228,8 @@ class _BannerStatItem extends StatelessWidget {
           children: [
             Text(
               count.toString(),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 26,
                 fontWeight: FontWeight.w900,
@@ -214,6 +239,9 @@ class _BannerStatItem extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               label,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 13,
                 color: Colors.white.withValues(alpha: 0.85),
@@ -282,13 +310,15 @@ class _StatCard extends StatelessWidget {
                   ),
                   child: Icon(icon, color: color, size: 24),
                 ),
-                const SizedBox(width: 16),
+                const SizedBox(width: 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           fontSize: 15.5,
                           fontWeight: FontWeight.bold,
@@ -298,6 +328,8 @@ class _StatCard extends StatelessWidget {
                       const SizedBox(height: 3),
                       Text(
                         subtitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 12.5,
                           color: Colors.grey.shade500,
@@ -306,10 +338,10 @@ class _StatCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
+                    horizontal: 11,
                     vertical: 6,
                   ),
                   decoration: BoxDecoration(
@@ -325,7 +357,7 @@ class _StatCard extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 const Icon(
                   LucideIcons.chevron_right,
                   size: 18,

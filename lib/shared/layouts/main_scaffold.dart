@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -21,18 +22,53 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _isDrawerOpen = false;
 
+  void _unfocusActiveInput() {
+    FocusManager.instance.primaryFocus?.unfocus();
+  }
+
+  void _setDrawerStateSafely(bool isOpened) {
+    if (!mounted || _isDrawerOpen == isOpened) return;
+
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _isDrawerOpen != isOpened) {
+          setState(() => _isDrawerOpen = isOpened);
+        }
+      });
+    } else {
+      setState(() => _isDrawerOpen = isOpened);
+    }
+  }
+
   void _onTabClick(int index) {
+    // Release any active keyboard/input focus before switching tabs or opening drawer
+    _unfocusActiveInput();
+
     // TAB 3: PROFILE DRAWER
     if (index == 3) {
       _scaffoldKey.currentState?.openDrawer();
       return;
     }
 
+    // Close drawer cleanly if switching tabs while it is open
+    if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+      _scaffoldKey.currentState?.closeDrawer();
+    }
+
+    final branchCount = widget.navigationShell.route.branches.length;
+    if (index < 0 || index >= branchCount) return;
+
     // TAB 1 & 2: RESTRICTED TABS (Orders & Chat) REQUIRE AUTHENTICATION
     if (index == 1 || index == 2) {
       final bool isAuth = ref.read(isAuthenticatedProvider);
       if (!isAuth) {
-        context.push(AppRoutes.login);
+        final targetRoute = index == 1
+            ? AppRoutes.jobDashboard
+            : AppRoutes.chatList;
+        final encodedFrom = Uri.encodeComponent(targetRoute);
+        context.push('${AppRoutes.login}?from=$encodedFrom');
         return;
       }
     }
@@ -48,23 +84,16 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
     final currentIndex = widget.navigationShell.currentIndex;
     final isAuth = ref.watch(isAuthenticatedProvider);
 
-    // ✅ Only watch chatSessionsProvider when authenticated to prevent 401 errors on startup
+    // Watches only the aggregated unread integer to avoid rebuilds on typing/presence events
     final int totalUnreadCount = isAuth
-        ? ref
-              .watch(chatSessionsProvider)
-              .maybeWhen(
-                data: (sessions) => sessions.fold<int>(
-                  0,
-                  (sum, session) => sum + session.unreadCount,
-                ),
-                orElse: () => 0,
-              )
+        ? ref.watch(totalUnreadChatCountProvider)
         : 0;
 
     return PopScope(
       canPop: currentIndex == 0 && !_isDrawerOpen,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
+        _unfocusActiveInput();
 
         // 1. If the Profile Drawer is open, close it first
         if (_isDrawerOpen ||
@@ -81,16 +110,12 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
       child: Scaffold(
         key: _scaffoldKey,
         drawer: const ProfileDrawer(),
-        onDrawerChanged: (isOpened) {
-          if (_isDrawerOpen != isOpened) {
-            setState(() => _isDrawerOpen = isOpened);
-          }
-        },
+        onDrawerChanged: _setDrawerStateSafely,
         body: widget.navigationShell,
         extendBody: true,
         bottomNavigationBar: Container(
           margin: EdgeInsets.only(
-            bottom: MediaQuery.of(context).padding.bottom + 8,
+            bottom: MediaQuery.paddingOf(context).bottom + 8,
             left: 16,
             right: 16,
           ),
@@ -105,49 +130,45 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
               ),
             ],
           ),
-          child: SafeArea(
-            top: false,
-            bottom: false,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
-                children: [
-                  Expanded(
-                    child: _NavItem(
-                      icon: LucideIcons.house,
-                      label: 'Главная',
-                      isSelected: currentIndex == 0,
-                      onTap: () => _onTabClick(0),
-                    ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                Expanded(
+                  child: _NavItem(
+                    icon: LucideIcons.house,
+                    label: 'Главная',
+                    isSelected: currentIndex == 0 && !_isDrawerOpen,
+                    onTap: () => _onTabClick(0),
                   ),
-                  Expanded(
-                    child: _NavItem(
-                      icon: LucideIcons.clipboard_list,
-                      label: 'Заказы',
-                      isSelected: currentIndex == 1,
-                      onTap: () => _onTabClick(1),
-                    ),
+                ),
+                Expanded(
+                  child: _NavItem(
+                    icon: LucideIcons.clipboard_list,
+                    label: 'Заказы',
+                    isSelected: currentIndex == 1 && !_isDrawerOpen,
+                    onTap: () => _onTabClick(1),
                   ),
-                  Expanded(
-                    child: _NavItem(
-                      icon: LucideIcons.message_circle_more,
-                      label: 'Чат',
-                      isSelected: currentIndex == 2,
-                      badge: totalUnreadCount,
-                      onTap: () => _onTabClick(2),
-                    ),
+                ),
+                Expanded(
+                  child: _NavItem(
+                    icon: LucideIcons.message_circle_more,
+                    label: 'Чат',
+                    isSelected: currentIndex == 2 && !_isDrawerOpen,
+                    badge: totalUnreadCount,
+                    onTap: () => _onTabClick(2),
                   ),
-                  Expanded(
-                    child: _NavItem(
-                      icon: LucideIcons.user,
-                      label: 'Профиль',
-                      isSelected: _isDrawerOpen,
-                      onTap: () => _onTabClick(3),
-                    ),
+                ),
+                Expanded(
+                  child: _NavItem(
+                    icon: LucideIcons.user,
+                    label: 'Профиль',
+                    isSelected: _isDrawerOpen,
+                    onTap: () => _onTabClick(3),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
@@ -175,75 +196,88 @@ class _NavItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final color = isSelected ? const Color(0xFF0F172A) : Colors.grey.shade400;
 
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Stack(
-            clipBehavior: Clip.none,
-            children: [
-              Icon(icon, color: color, size: 24),
-              Positioned(
-                right: -10,
-                top: -6,
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 250),
-                  transitionBuilder:
-                      (Widget child, Animation<double> animation) {
-                        return ScaleTransition(scale: animation, child: child);
-                      },
-                  child: badge > 0
-                      ? Container(
-                          key: ValueKey<int>(badge),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 2,
-                          ),
-                          constraints: const BoxConstraints(
-                            minWidth: 18,
-                            minHeight: 18,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFEF4444),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.white, width: 1.5),
-                          ),
-                          alignment: Alignment.center,
-                          child: Text(
-                            badge > 99 ? '99+' : badge.toString(),
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 9,
-                              fontWeight: FontWeight.bold,
-                              height: 1,
+    return Semantics(
+      button: true,
+      selected: isSelected,
+      label: label,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Icon(icon, color: color, size: 24),
+                Positioned(
+                  right: -10,
+                  top: -6,
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 250),
+                    transitionBuilder:
+                        (Widget child, Animation<double> animation) {
+                          return ScaleTransition(
+                            scale: animation,
+                            child: child,
+                          );
+                        },
+                    child: badge > 0
+                        ? Container(
+                            key: ValueKey<int>(badge),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 2,
                             ),
-                          ),
-                        )
-                      : const SizedBox.shrink(key: ValueKey<int>(0)),
+                            constraints: const BoxConstraints(
+                              minWidth: 18,
+                              minHeight: 18,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFEF4444),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: Colors.white,
+                                width: 1.5,
+                              ),
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              badge > 99 ? '99+' : badge.toString(),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 9,
+                                fontWeight: FontWeight.bold,
+                                height: 1,
+                              ),
+                            ),
+                          )
+                        : const SizedBox.shrink(key: ValueKey<int>(0)),
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-              fontSize: 10,
+              ],
             ),
-          ),
-        ],
+            const SizedBox(height: 4),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: color,
+                fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                fontSize: 10,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
 // =======================================================
-// ANIMATED TAB STACK
+// ANIMATED TAB STACK (Safe fallback if referenced elsewhere)
 // =======================================================
 class FadeIndexedStack extends StatefulWidget {
   final int index;
@@ -263,18 +297,24 @@ class FadeIndexedStack extends StatefulWidget {
 
 class _FadeIndexedStackState extends State<FadeIndexedStack>
     with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
+  late final AnimationController _controller;
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(vsync: this, duration: widget.duration);
-    _controller.forward();
+    _controller = AnimationController(
+      vsync: this,
+      duration: widget.duration,
+      value: 1.0,
+    );
   }
 
   @override
   void didUpdateWidget(FadeIndexedStack oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.duration != oldWidget.duration) {
+      _controller.duration = widget.duration;
+    }
     if (widget.index != oldWidget.index) {
       _controller.forward(from: 0.0);
     }
@@ -288,9 +328,27 @@ class _FadeIndexedStackState extends State<FadeIndexedStack>
 
   @override
   Widget build(BuildContext context) {
+    if (widget.children.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final safeIndex = widget.index.clamp(0, widget.children.length - 1);
+
     return FadeTransition(
       opacity: _controller,
-      child: IndexedStack(index: widget.index, children: widget.children),
+      child: IndexedStack(
+        index: safeIndex,
+        children: List<Widget>.generate(widget.children.length, (i) {
+          final isActive = i == safeIndex;
+          return TickerMode(
+            enabled: isActive,
+            child: ExcludeFocus(
+              excluding: !isActive,
+              child: widget.children[i],
+            ),
+          );
+        }),
+      ),
     );
   }
 }

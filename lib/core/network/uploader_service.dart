@@ -1,394 +1,253 @@
-// import 'dart:io';
-
-// import 'package:dio/dio.dart';
-// import 'package:flutter_image_compress/flutter_image_compress.dart';
-// import 'package:flutter_riverpod/flutter_riverpod.dart';
-// import 'package:path_provider/path_provider.dart';
-
-// import 'api_client.dart';
-// import 'api_exceptions.dart'; // Ensure this exists in your project
-
-// /// Provider for the UploaderService
-// final uploaderServiceProvider = Provider<UploaderService>((ref) {
-//   final apiClient = ref.watch(apiClientProvider);
-//   return UploaderService(apiClient);
-// });
-
-// class UploaderService {
-//   final ApiClient _apiClient;
-
-//   UploaderService(this._apiClient);
-
-//   /// Uploads a file directly to the cloud (MinIO/S3) using a Presigned URL.
-//   /// Safely handles images (with compression) mimicking the web behavior.
-//   Future<String> uploadFileDirectly({
-//     required File file,
-//     required String endpoint,
-//     Map<String, dynamic>? payloadData,
-//     bool compress = true,
-//     String imageContext = 'profile', // 'profile', 'jobs', 'banner', 'chats'
-//     bool isGetRequest = false, // ✅ Set to true when using with the Chat backend
-//   }) async {
-//     try {
-//       File fileToUpload = file;
-//       String originalName = file.path.split('/').last.toLowerCase();
-//       String finalFileName = originalName;
-
-//       // 1. Client-Side Compression (Images only, skip GIFs)
-//       final isImage = _isImageExtension(originalName);
-//       final isGif = originalName.endsWith('.gif');
-
-//       if (compress && isImage && !isGif) {
-//         final isProfile = imageContext == 'profile';
-//         final isBanner = imageContext == 'banner';
-
-//         // Match Web quality and sizing thresholds
-//         final int targetWidth = isProfile ? 600 : 1920;
-//         final int quality = isProfile ? 70 : (isBanner ? 90 : 80);
-
-//         try {
-//           // Force .jpg extension for standardized cloud delivery
-//           final baseName = originalName.split('.').first;
-//           finalFileName = '$baseName.jpg';
-
-//           // Get a temporary directory to save the compressed file
-//           final tempDir = await getTemporaryDirectory();
-//           final targetPath =
-//               '${tempDir.path}/${DateTime.now().millisecondsSinceEpoch}_$finalFileName';
-
-//           final XFile? compressedFile =
-//               await FlutterImageCompress.compressAndGetFile(
-//                 file.absolute.path,
-//                 targetPath,
-//                 quality: quality,
-//                 minWidth: targetWidth,
-//                 minHeight: targetWidth,
-//                 format: CompressFormat.jpeg,
-//               );
-
-//           if (compressedFile != null) {
-//             fileToUpload = File(compressedFile.path);
-//           }
-//         } catch (error) {
-//           // Fallback to original file if compression fails
-//           print(
-//             'Client-side compression failed, proceeding with original file: $error',
-//           );
-//           finalFileName = originalName;
-//         }
-//       }
-
-//       // 2. Build the exact payload
-//       final requestBody = {...?payloadData, 'fileName': finalFileName};
-
-//       // 3. Request the Presigned URL from the Fastify Backend
-//       // Support both GET and POST depending on the endpoint design
-//       final Response presignedResponse;
-//       if (isGetRequest) {
-//         presignedResponse = await _apiClient.dio.get(
-//           endpoint,
-//           queryParameters: requestBody,
-//         );
-//       } else {
-//         presignedResponse = await _apiClient.dio.post(
-//           endpoint,
-//           data: requestBody,
-//         );
-//       }
-
-//       // ✅ Map backend response safely ('url' is from our Fastify chat backend)
-//       final String uploadUrl =
-//           presignedResponse.data['url'] ??
-//           presignedResponse.data['uploadUrl'] ??
-//           presignedResponse.data['presignedUrl'];
-
-//       // final String publicUrl = presignedResponse.data['publicUrl'];
-//       // final String mimeType =
-//       //     presignedResponse.data['mimeType'] ?? _inferMimeType(finalFileName);
-
-//       final String publicUrl = presignedResponse.data['publicUrl'];
-//       final String mimeType =
-//           presignedResponse.data['mimeType'] ??
-//           presignedResponse.data['headers']?['Content-Type'] ??
-//           _inferMimeType(finalFileName);
-
-//       // 4. Upload directly to Cloud Storage via PUT request
-//       // ✅ We use a fresh, unauthenticated Dio instance to bypass JWT interceptors (prevents MinIO Auth errors)
-//       final uploadDio = Dio();
-//       final fileLength = await fileToUpload.length();
-
-//       final uploadResult = await uploadDio.put(
-//         uploadUrl,
-//         data: fileToUpload.openRead(),
-//         options: Options(
-//           headers: {
-//             Headers.contentLengthHeader: fileLength,
-//             Headers.contentTypeHeader: mimeType,
-//           },
-//           sendTimeout: null, // Remove timeouts for large uploads
-//           receiveTimeout: null,
-//         ),
-//       );
-
-//       if (uploadResult.statusCode != 200 && uploadResult.statusCode != 201) {
-//         throw Exception(
-//           'Failed to upload file to storage bucket: ${uploadResult.statusCode}',
-//         );
-//       }
-
-//       // Clean up the temporary compressed file to free up cache space
-//       if (fileToUpload.path != file.path && await fileToUpload.exists()) {
-//         await fileToUpload.delete();
-//       }
-
-//       // 5. Return the public URL
-//       return publicUrl;
-//     } on DioException catch (e) {
-//       throw ApiException.fromDioException(e);
-//     } catch (e) {
-//       throw ApiException('Ошибка при загрузке файла: $e');
-//     }
-//   }
-
-//   /// Helper to determine if the file is an image based on extension
-//   bool _isImageExtension(String name) {
-//     final lower = name.toLowerCase();
-//     return lower.endsWith('.png') ||
-//         lower.endsWith('.jpg') ||
-//         lower.endsWith('.jpeg') ||
-//         lower.endsWith('.webp') ||
-//         lower.endsWith('.gif');
-//   }
-
-//   /// Determines the MIME type based on file extension
-//   String _inferMimeType(String name) {
-//     final lowerName = name.toLowerCase();
-//     if (lowerName.endsWith('.png')) return 'image/png';
-//     if (lowerName.endsWith('.webp')) return 'image/webp';
-//     if (lowerName.endsWith('.gif')) return 'image/gif';
-//     if (lowerName.endsWith('.pdf')) return 'application/pdf';
-//     return 'image/jpeg'; // Default for compressed images
-//   }
-// }
-
 import 'dart:developer';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'api_client.dart';
 import 'api_exceptions.dart';
 
-typedef JsonMap = Map<String, dynamic>;
-
 /// Provider for the UploaderService
 final uploaderServiceProvider = Provider<UploaderService>((ref) {
   final apiClient = ref.watch(apiClientProvider);
-  return UploaderService(apiClient);
+  final service = UploaderService(apiClient);
+  ref.onDispose(service.dispose);
+  return service;
 });
 
 class UploaderService {
+  static const int _maxUploadBytes = 25 * 1024 * 1024; // 25 MB safety cap
+
   final ApiClient _apiClient;
 
-  // Fresh, unauthenticated Dio instance to bypass JWT interceptors (prevents MinIO S3 signature errors)
-  final Dio _uploadDio = Dio(
-    BaseOptions(
-      connectTimeout: const Duration(seconds: 30),
-      sendTimeout: const Duration(seconds: 90),
-      receiveTimeout: const Duration(seconds: 90),
-    ),
-  );
+  /// Dedicated unauthenticated Dio client for direct MinIO/S3 PUT uploads
+  /// (never attaches Klinciti JWT headers; reuses TLS connections).
+  final Dio _uploadDio;
 
-  UploaderService(this._apiClient);
+  UploaderService(this._apiClient)
+    : _uploadDio = Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 20),
+          sendTimeout: const Duration(seconds: 120),
+          receiveTimeout: const Duration(seconds: 60),
+        ),
+      );
 
-  /// Uploads a file directly to the cloud (MinIO/S3) using a Presigned URL.
-  /// Safely handles camera & gallery images (with compression).
+  void dispose() {
+    _uploadDio.close(force: true);
+  }
+
+  /// Uploads a file directly to cloud storage (MinIO/S3) via a backend Presigned URL.
+  /// Compresses images (including HEIC/HEIF/JFIF -> JPEG) and strips EXIF GPS metadata.
   Future<String> uploadFileDirectly({
     required File file,
     required String endpoint,
-    JsonMap? payloadData,
+    Map<String, dynamic>? payloadData,
     bool compress = true,
     String imageContext =
         'profile', // 'profile', 'avatar', 'kyc', 'jobs', 'banner', 'chats'
     bool isGetRequest = false,
   }) async {
     File fileToUpload = file;
+    File? tempCompressedFile;
 
     try {
-      String originalName = file.path
-          .split(Platform.pathSeparator)
-          .last
-          .toLowerCase();
-      if (!originalName.contains('.')) {
-        originalName = '$originalName.jpg';
+      if (!await file.exists()) {
+        throw ApiException('Выбранный файл не найден');
       }
+
+      final originalName = _sanitizeFileName(p.basename(file.path));
       String finalFileName = originalName;
 
-      // 1. Client-Side Compression (Images only, skip GIFs)
-      final isImage = _isImageExtension(originalName);
-      final isGif = originalName.endsWith('.gif');
+      // 1. Client-Side Image Compression & EXIF GPS Stripping (skip GIFs)
+      final ext = p.extension(originalName).toLowerCase();
+      final isCompressibleImage = _isCompressibleImageExtension(ext);
 
-      if (compress && isImage && !isGif) {
-        final isProfile = imageContext == 'profile' || imageContext == 'avatar';
-        final isBanner = imageContext == 'banner';
-        final isKyc = imageContext == 'kyc';
+      if (compress && isCompressibleImage) {
+        final ctx = imageContext.trim().toLowerCase();
+        final isAvatar = ctx == 'profile' || ctx == 'avatar';
+        final isBanner = ctx == 'banner';
+        final isKyc = ctx == 'kyc';
 
-        final int targetWidth = isProfile ? 600 : 1920;
-        final int quality = isProfile
-            ? 75
-            : (isBanner ? 90 : (isKyc ? 82 : 80));
+        final int targetDimension = isAvatar ? 600 : 1920;
+        final int quality = isAvatar ? 70 : (isBanner ? 90 : (isKyc ? 85 : 80));
 
         try {
-          final timestamp = DateTime.now().millisecondsSinceEpoch;
-          final safeCompressedName = 'img_${imageContext}_$timestamp.jpg';
+          final baseName = _sanitizeBaseName(
+            p.basenameWithoutExtension(originalName),
+          );
+          final compressedName = '$baseName.jpg';
 
           final tempDir = await getTemporaryDirectory();
-          final targetPath = '${tempDir.path}/$safeCompressedName';
+          final targetPath = p.join(
+            tempDir.path,
+            'upload_${DateTime.now().microsecondsSinceEpoch}_$compressedName',
+          );
 
-          final XFile? compressedFile =
+          final XFile? compressed =
               await FlutterImageCompress.compressAndGetFile(
                 file.absolute.path,
                 targetPath,
                 quality: quality,
-                minWidth: targetWidth,
-                minHeight: targetWidth,
+                minWidth: targetDimension,
+                minHeight: targetDimension,
                 format: CompressFormat.jpeg,
+                keepExif: false, // Strip GPS & device EXIF for user privacy
+                autoCorrectionAngle: true,
               );
 
-          if (compressedFile != null) {
-            fileToUpload = File(compressedFile.path);
-            // Only switch filename to .jpg after confirming compression succeeded
-            finalFileName = safeCompressedName;
+          if (compressed != null) {
+            final candidate = File(compressed.path);
+            if (await candidate.exists() && await candidate.length() > 0) {
+              tempCompressedFile = candidate;
+              fileToUpload = candidate;
+              finalFileName = compressedName;
+            }
           }
         } catch (error) {
-          log(
-            '⚠️ Client-side compression failed, proceeding with original file: $error',
-          );
+          if (kDebugMode) {
+            log(
+              'Client-side compression failed, falling back to original file: $error',
+              name: 'UploaderService',
+            );
+          }
           finalFileName = originalName;
+          fileToUpload = file;
         }
       }
 
-      // 2. Build the exact payload for Fastify
+      // 2. Validate file size before requesting a presigned URL
+      final fileLength = await fileToUpload.length();
+      if (fileLength <= 0) {
+        throw ApiException('Файл пуст и не может быть загружен');
+      }
+      if (fileLength > _maxUploadBytes) {
+        throw ApiException('Размер файла превышает допустимый предел (25 МБ)');
+      }
+
+      // 3. Request Presigned URL from the Fastify backend
       final requestBody = <String, dynamic>{
         ...?payloadData,
         'fileName': finalFileName,
       };
 
-      // 3. Request the Presigned URL from the Fastify Backend
-      final Response presignedResponse;
-      if (isGetRequest) {
-        presignedResponse = await _apiClient.dio.get(
-          endpoint,
-          queryParameters: requestBody,
-        );
-      } else {
-        presignedResponse = await _apiClient.dio.post(
-          endpoint,
-          data: requestBody,
-        );
-      }
+      final Response<dynamic> presignedResponse = isGetRequest
+          ? await _apiClient.dio.get(endpoint, queryParameters: requestBody)
+          : await _apiClient.dio.post(endpoint, data: requestBody);
 
-      final responseMap = presignedResponse.data is Map
-          ? JsonMap.from(presignedResponse.data as Map)
-          : JsonMap();
+      final rawBody = presignedResponse.data is Map
+          ? Map<String, dynamic>.from(presignedResponse.data as Map)
+          : <String, dynamic>{};
+      final data = rawBody['data'] is Map
+          ? Map<String, dynamic>.from(rawBody['data'] as Map)
+          : rawBody;
 
-      final String? uploadUrl =
-          (responseMap['url'] ??
-                  responseMap['uploadUrl'] ??
-                  responseMap['presignedUrl'])
-              ?.toString();
-
-      final String? publicUrl =
-          (responseMap['publicUrl'] ?? responseMap['fileUrl'])?.toString();
-
-      if (uploadUrl == null ||
-          uploadUrl.isEmpty ||
-          publicUrl == null ||
-          publicUrl.isEmpty) {
-        throw Exception('Сервер не вернул ссылку для загрузки файла');
-      }
-
-      final headersMap = responseMap['headers'] is Map
-          ? JsonMap.from(responseMap['headers'] as Map)
-          : null;
-
+      final String uploadUrl =
+          (data['url'] ?? data['uploadUrl'] ?? data['presignedUrl'] ?? '')
+              .toString()
+              .trim();
+      final String publicUrl = (data['publicUrl'] ?? '').toString().trim();
       final String mimeType =
-          (responseMap['mimeType'] ??
-                  headersMap?['Content-Type'] ??
-                  _inferMimeType(finalFileName))
-              .toString();
+          (data['mimeType'] ?? '').toString().trim().isNotEmpty
+          ? data['mimeType'].toString().trim()
+          : _inferMimeType(finalFileName);
 
-      // 4. Upload binary bytes directly to MinIO via PUT request
-      // Using Uint8List avoids chunked transfer encoding issues on S3/MinIO PUT
-      final Uint8List fileBytes = await fileToUpload.readAsBytes();
+      if (uploadUrl.isEmpty || publicUrl.isEmpty) {
+        throw ApiException('Сервер не вернул ссылку для загрузки файла');
+      }
 
-      final uploadResult = await _uploadDio.put(
+      if (kReleaseMode && !uploadUrl.startsWith('https://')) {
+        throw ApiException('Небезопасный URL хранилища в production-сборке');
+      }
+
+      // 4. Stream file directly to Cloud Storage via unauthenticated PUT
+      final uploadResult = await _uploadDio.put<dynamic>(
         uploadUrl,
-        data: fileBytes,
+        data: fileToUpload.openRead(),
         options: Options(
-          headers: {
-            Headers.contentLengthHeader: fileBytes.length,
-            Headers.contentTypeHeader: mimeType,
-          },
-          responseType: ResponseType.plain,
+          contentType: mimeType,
+          headers: {Headers.contentLengthHeader: fileLength},
         ),
       );
 
       final statusCode = uploadResult.statusCode ?? 0;
       if (statusCode < 200 || statusCode >= 300) {
-        throw Exception(
-          'Ошибка загрузки в облачное хранилище (код: $statusCode)',
+        throw ApiException('Ошибка хранилища при загрузке файла ($statusCode)');
+      }
+
+      return publicUrl;
+    } on ApiException {
+      rethrow;
+    } on DioException catch (e) {
+      if (kDebugMode) {
+        log(
+          'MinIO/API upload DioException (${e.response?.statusCode}): ${e.response?.data ?? e.message}',
+          name: 'UploaderService',
         );
       }
-
-      // Clean up the temporary compressed file to free up cache space
-      if (fileToUpload.path != file.path && await fileToUpload.exists()) {
-        await fileToUpload.delete();
-      }
-
-      log('✅ Uploaded to MinIO: $publicUrl (${fileBytes.length} bytes)');
-      return publicUrl;
-    } on DioException catch (e) {
-      log(
-        '❌ UploaderService DioException: ${e.response?.statusCode} - ${e.response?.data}',
-      );
       throw ApiException.fromDioException(e);
     } catch (e) {
-      log('❌ UploaderService Error: $e');
-      if (e is ApiException) rethrow;
-      throw ApiException('Ошибка при загрузке файла: $e');
+      if (kDebugMode) {
+        log('Upload failed: $e', name: 'UploaderService');
+      }
+      throw ApiException('Не удалось загрузить файл. Попробуйте еще раз.');
+    } finally {
+      // Always clean up temporary compressed files, even when uploads fail
+      if (tempCompressedFile != null && tempCompressedFile.path != file.path) {
+        try {
+          if (await tempCompressedFile.exists()) {
+            await tempCompressedFile.delete();
+          }
+        } catch (_) {
+          // Best-effort temp cache cleanup
+        }
+      }
     }
   }
 
-  /// Helper to determine if the file is an image based on extension
-  bool _isImageExtension(String name) {
-    final lower = name.toLowerCase();
-    return lower.endsWith('.png') ||
-        lower.endsWith('.jpg') ||
-        lower.endsWith('.jpeg') ||
-        lower.endsWith('.webp') ||
-        lower.endsWith('.heic') ||
-        lower.endsWith('.heif') ||
-        lower.endsWith('.gif');
+  bool _isCompressibleImageExtension(String ext) {
+    return ext == '.png' ||
+        ext == '.jpg' ||
+        ext == '.jpeg' ||
+        ext == '.jfif' ||
+        ext == '.webp' ||
+        ext == '.heic' ||
+        ext == '.heif';
   }
 
-  /// Determines the MIME type based on file extension
+  String _sanitizeBaseName(String raw) {
+    final cleaned = raw.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+    if (cleaned.isEmpty) return 'file';
+    return cleaned.length > 60 ? cleaned.substring(0, 60) : cleaned;
+  }
+
+  String _sanitizeFileName(String rawName) {
+    final ext = p.extension(rawName).toLowerCase();
+    final base = _sanitizeBaseName(p.basenameWithoutExtension(rawName));
+    return '$base$ext';
+  }
+
   String _inferMimeType(String name) {
-    final lowerName = name.toLowerCase();
-    if (lowerName.endsWith('.png')) return 'image/png';
-    if (lowerName.endsWith('.webp')) return 'image/webp';
-    if (lowerName.endsWith('.gif')) return 'image/gif';
-    if (lowerName.endsWith('.heic') || lowerName.endsWith('.heif')) {
-      return 'image/heic';
+    switch (p.extension(name).toLowerCase()) {
+      case '.png':
+        return 'image/png';
+      case '.webp':
+        return 'image/webp';
+      case '.gif':
+        return 'image/gif';
+      case '.heic':
+        return 'image/heic';
+      case '.heif':
+        return 'image/heif';
+      case '.pdf':
+        return 'application/pdf';
+      case '.jfif':
+      default:
+        return 'image/jpeg';
     }
-    if (lowerName.endsWith('.pdf')) return 'application/pdf';
-    if (lowerName.endsWith('.mp4')) return 'video/mp4';
-    if (lowerName.endsWith('.mp3')) return 'audio/mpeg';
-    if (lowerName.endsWith('.wav')) return 'audio/wav';
-    return 'image/jpeg';
   }
 }

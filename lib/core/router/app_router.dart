@@ -1,8 +1,12 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../network/api_client.dart';
 import '../../features/auth/presentation/auth_screen.dart';
 import '../../features/auth/providers/auth_provider.dart';
 import '../../features/chat/data/models/chat_session_model.dart';
@@ -14,6 +18,8 @@ import '../../features/jobs/presentation/job_detail_screen.dart';
 import '../../features/jobs/presentation/job_list_screen.dart';
 import '../../features/notifications/presentation/notifications_screen.dart';
 import '../../features/onboarding/onboarding_screen.dart';
+import '../../features/payments/presentation/linked_cards_screen.dart';
+import '../../features/payments/presentation/transactions_screen.dart';
 import '../../features/profile/presentation/profile_edit_screen.dart';
 import '../../features/registration/presentation/onboarding_resolver_screen.dart';
 import '../../features/registration/presentation/pending_review_screen.dart';
@@ -21,124 +27,201 @@ import '../../features/registration/presentation/rejected_screen.dart';
 import '../../features/registration/presentation/step2_screen.dart';
 import '../../features/registration/presentation/step3_screen.dart';
 import '../../features/registration/presentation/step4_screen.dart';
-import '../../features/payments/presentation/linked_cards_screen.dart';
-import '../../features/payments/presentation/transactions_screen.dart';
+import '../../features/wallet/presentation/worker_wallet_screen.dart';
 import '../../shared/layouts/main_scaffold.dart';
 import 'route_names.dart';
 
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 
-/// Notifies GoRouter to re-evaluate `redirect` when auth or user status changes
-/// WITHOUT destroying and recreating the GoRouter navigation stack.
+const _registrationRoutes = <String>[
+  AppRoutes.workerResolve,
+  AppRoutes.workerStep2,
+  AppRoutes.workerStep3,
+  AppRoutes.workerStep4,
+  AppRoutes.workerPendingReview,
+  AppRoutes.workerRejected,
+];
+
+const _restrictedPrefixes = <String>[
+  AppRoutes.jobDashboard,
+  '/jobs',
+  AppRoutes.chatList,
+  AppRoutes.chatDetail,
+  AppRoutes.notifications,
+  AppRoutes.profileEdit,
+  AppRoutes.support,
+  AppRoutes.workerWallet,
+  AppRoutes.paymentMethods,
+  AppRoutes.workerTransactions,
+  ..._registrationRoutes,
+];
+
+bool _matchesRoutePrefix(String location, String prefix) {
+  return location == prefix || location.startsWith('$prefix/');
+}
+
+bool _isRestrictedLocation(String location) {
+  return _restrictedPrefixes.any((p) => _matchesRoutePrefix(location, p));
+}
+
+bool _isRegistrationLocation(String location) {
+  return _registrationRoutes.any((r) => _matchesRoutePrefix(location, r));
+}
+
+/// Notifies GoRouter to re-evaluate `redirect` when auth or worker moderation
+/// status changes without destroying the GoRouter navigation stack.
 class _RouterRefreshNotifier extends ChangeNotifier {
+  final List<ProviderSubscription<dynamic>> _subscriptions = [];
+
   _RouterRefreshNotifier(Ref ref) {
-    ref.listen(isAuthenticatedProvider, (previous, next) => notifyListeners());
+    _subscriptions.addAll([
+      ref.listen<bool>(isAuthenticatedProvider, (_, __) => notifyListeners()),
+      ref.listen<String>(
+        workerModerationStatusProvider,
+        (_, __) => notifyListeners(),
+      ),
+      ref.listen<bool>(
+        requiresWorkerOnboardingProvider,
+        (_, __) => notifyListeners(),
+      ),
+      ref.listen<UserMap?>(currentUserProvider, (prev, next) {
+        final prevAuth = prev?['auth_status'] ?? prev?['authStatus'];
+        final nextAuth = next?['auth_status'] ?? next?['authStatus'];
+        final prevStep = prev?['onboardingStep'];
+        final nextStep = next?['onboardingStep'];
 
-    ref.listen(currentUserProvider, (prev, next) {
-      final prevMod = prev?['moderationStatus'] ?? prev?['moderation_status'];
-      final nextMod = next?['moderationStatus'] ?? next?['moderation_status'];
-      final prevAuth = prev?['auth_status'] ?? prev?['authStatus'];
-      final nextAuth = next?['auth_status'] ?? next?['authStatus'];
-      final prevStep = prev?['onboardingStep'];
-      final nextStep = next?['onboardingStep'];
-
-      if (prevMod != nextMod || prevAuth != nextAuth || prevStep != nextStep) {
-        notifyListeners();
-      }
-    });
+        if (prevAuth != nextAuth || prevStep != nextStep) {
+          notifyListeners();
+        }
+      }),
+    ]);
   }
+
+  @override
+  void dispose() {
+    for (final sub in _subscriptions) {
+      sub.close();
+    }
+    _subscriptions.clear();
+    super.dispose();
+  }
+}
+
+String? _evaluateRedirect(
+  Ref ref,
+  GoRouterState state,
+  bool hasSeenOnboarding,
+) {
+  final location = state.matchedLocation;
+  final fullUri = state.uri.toString();
+
+  // 1. Show 2-page intro onboarding on first launch
+  if (!hasSeenOnboarding && location != AppRoutes.onboarding) {
+    return AppRoutes.onboarding;
+  }
+
+  // Prevent returning to intro onboarding once completed
+  if (hasSeenOnboarding && location == AppRoutes.onboarding) {
+    return AppRoutes.home;
+  }
+
+  final isAuthenticated = ref.read(isAuthenticatedProvider);
+  final currentUser = ref.read(currentUserProvider);
+
+  // 2. Protect restricted routes when unauthenticated (preserve deep link)
+  if (_isRestrictedLocation(location) && !isAuthenticated) {
+    final encodedFrom = Uri.encodeComponent(fullUri);
+    return '${AppRoutes.login}?from=$encodedFrom';
+  }
+
+  // 3. Authenticated user routing & onboarding/moderation guard
+  if (isAuthenticated && currentUser != null) {
+    final modStatus = ref.read(workerModerationStatusProvider);
+    final needsOnboarding = ref.read(requiresWorkerOnboardingProvider);
+    final isUnapprovedWorker = modStatus != 'APPROVED' || needsOnboarding;
+
+    // If already logged in and sitting on /login, restore deep link or route appropriately
+    if (location == AppRoutes.login) {
+      if (isUnapprovedWorker) return AppRoutes.workerResolve;
+      final from = state.uri.queryParameters['from'];
+      if (from != null &&
+          from.startsWith('/') &&
+          !from.startsWith('//') &&
+          !_matchesRoutePrefix(from, AppRoutes.login)) {
+        return from;
+      }
+      return AppRoutes.home;
+    }
+
+    // If approved live by admin while sitting on a registration/review screen, enter the app
+    // if (!isUnapprovedWorker && _isRegistrationLocation(location)) {
+    //   return AppRoutes.home;
+    // }
+
+    if (!isUnapprovedWorker &&
+        _isRegistrationLocation(location) &&
+        !_matchesRoutePrefix(location, AppRoutes.workerStep4)) {
+      return AppRoutes.home;
+    }
+
+    // Allow only registration, support, and chat-detail routes for unapproved workers
+    final isRegistrationOrSupportRoute =
+        _isRegistrationLocation(location) ||
+        _matchesRoutePrefix(location, AppRoutes.support) ||
+        _matchesRoutePrefix(location, AppRoutes.chatDetail);
+
+    if (isUnapprovedWorker && !isRegistrationOrSupportRoute) {
+      return AppRoutes.workerResolve;
+    }
+  }
+
+  return null;
 }
 
 final routerProvider = Provider<GoRouter>((ref) {
   final refreshNotifier = _RouterRefreshNotifier(ref);
-  ref.onDispose(refreshNotifier.dispose);
+  bool hasSeenOnboardingCache = false;
 
-  return GoRouter(
+  // Bind global 401 & 403 APP_CONTEXT_MISMATCH / ACCOUNT_DELETED handler
+  Future.microtask(() {
+    ref.read(onUnauthorizedProvider.notifier).state = () {
+      unawaited(ref.read(authControllerProvider).clearSession());
+    };
+  });
+
+  final router = GoRouter(
     navigatorKey: rootNavigatorKey,
     initialLocation: AppRoutes.home,
     refreshListenable: refreshNotifier,
 
-    redirect: (context, state) async {
-      final prefs = await SharedPreferences.getInstance();
-      final hasSeenOnboarding = prefs.getBool('has_seen_onboarding') ?? false;
-
-      final location = state.matchedLocation;
-
-      // 1. Show 2-page intro onboarding on first launch
-      if (!hasSeenOnboarding && location != AppRoutes.onboarding) {
-        return AppRoutes.onboarding;
+    // Runs synchronously once onboarding cache is true to prevent tab-switch stalls
+    redirect: (context, state) {
+      if (!hasSeenOnboardingCache) {
+        return SharedPreferences.getInstance().then((prefs) {
+          hasSeenOnboardingCache =
+              prefs.getBool('has_seen_onboarding') ?? false;
+          return _evaluateRedirect(ref, state, hasSeenOnboardingCache);
+        });
       }
 
-      final isAuthenticated = ref.read(isAuthenticatedProvider);
-      final currentUser = ref.read(currentUserProvider);
-
-      // 2. Protect restricted routes when unauthenticated
-      final isRestrictedRoute =
-          location.startsWith(AppRoutes.jobDashboard) ||
-          location.startsWith('/jobs') ||
-          location.startsWith(AppRoutes.chatList) ||
-          location.startsWith(AppRoutes.chatDetail) ||
-          location.startsWith(AppRoutes.notifications) ||
-          location.startsWith(AppRoutes.profileEdit) ||
-          location.startsWith(AppRoutes.support) ||
-          location.startsWith('/worker/') ||
-          location.startsWith(AppRoutes.workerResolve);
-
-      if (isRestrictedRoute && !isAuthenticated) {
-        return AppRoutes.login;
-      }
-
-      // 3. Authenticated user routing & onboarding/moderation guard
-      if (isAuthenticated && currentUser != null) {
-        final modStatus =
-            (currentUser['moderationStatus'] ??
-                    currentUser['moderation_status'] ??
-                    'INCOMPLETE')
-                .toString()
-                .toUpperCase();
-
-        final isUnapprovedWorker =
-            modStatus == 'PENDING' ||
-            modStatus == 'INCOMPLETE' ||
-            modStatus == 'REJECTED';
-
-        // If already logged in and sitting on /login, route appropriately
-        if (location == AppRoutes.login) {
-          return isUnapprovedWorker ? AppRoutes.workerResolve : AppRoutes.home;
-        }
-
-        // Allow /worker/*, /onboarding-resolver, /support, and /chats/room/* so
-        // unapproved workers can complete registration or message support
-        final isRegistrationOrSupportRoute =
-            location.startsWith('/worker/') ||
-            location.startsWith(AppRoutes.workerResolve) ||
-            location.startsWith(AppRoutes.support) ||
-            location.startsWith(AppRoutes.chatDetail);
-
-        if (isUnapprovedWorker && !isRegistrationOrSupportRoute) {
-          return AppRoutes.workerResolve;
-        }
-      }
-
-      return null;
+      return _evaluateRedirect(ref, state, true);
     },
+
+    errorBuilder: (context, state) => _WorkerRouteNotFoundScreen(
+      uri: state.uri.toString(),
+      isAuthenticated: ref.read(isAuthenticatedProvider),
+    ),
 
     routes: [
       // ==========================================
       // BOTTOM NAVIGATION SHELL (TABS 0, 1, 2)
+      // Native IndexedStack avoids FadeTransition saveLayer ANRs on Android
       // ==========================================
-      StatefulShellRoute(
+      StatefulShellRoute.indexedStack(
         builder: (context, state, navigationShell) {
           return MainScaffold(navigationShell: navigationShell);
         },
-        navigatorContainerBuilder: (context, navigationShell, children) {
-          return FadeIndexedStack(
-            index: navigationShell.currentIndex,
-            children: children,
-          );
-        },
         branches: [
-          // Tab 0: Home Screen
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -147,8 +230,6 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-
-          // Tab 1: Job Dashboard Screen
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -157,8 +238,6 @@ final routerProvider = Provider<GoRouter>((ref) {
               ),
             ],
           ),
-
-          // Tab 2: Chat Inbox Screen
           StatefulShellBranch(
             routes: [
               GoRoute(
@@ -175,7 +254,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       // ==========================================
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
-        path: AppRoutes.jobList, // '/jobs/list?status=...'
+        path: AppRoutes.jobList,
         builder: (context, state) {
           final status = state.uri.queryParameters['status'] ?? 'ACCEPTED';
           return JobListScreen(status: status);
@@ -183,23 +262,52 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
-        path: '${AppRoutes.jobDetail}/:id', // '/jobs/detail/:id'
+        path: '${AppRoutes.jobDetail}/:id',
         builder: (context, state) {
-          final jobId = state.pathParameters['id']!;
+          final jobId = state.pathParameters['id'] ?? '';
           return JobDetailScreen(jobId: jobId);
         },
       ),
 
+      // ==========================================
+      // FINANCES, CARDS & WALLET ROUTES
+      // ==========================================
       GoRoute(
-        path: AppRoutes.paymentMethods,
         parentNavigatorKey: rootNavigatorKey,
+        path: AppRoutes.paymentMethods,
         builder: (context, state) =>
             const LinkedCardsScreen(isWorkerPayoutMode: true),
       ),
       GoRoute(
-        path: AppRoutes.workerTransactions,
         parentNavigatorKey: rootNavigatorKey,
+        path: AppRoutes.workerTransactions,
         builder: (context, state) => const WorkerTransactionsScreen(),
+      ),
+      GoRoute(
+        parentNavigatorKey: rootNavigatorKey,
+        path: AppRoutes.workerWallet,
+        name: 'workerWallet',
+        builder: (context, state) {
+          return Consumer(
+            builder: (context, ref, _) {
+              final user = ref.watch(currentUserProvider);
+              final workerId =
+                  (user?['id'] ?? user?['user_id'] ?? user?['userId'] ?? '')
+                      .toString()
+                      .trim();
+
+              if (workerId.isEmpty) {
+                return const Scaffold(
+                  body: Center(
+                    child: CircularProgressIndicator(color: Color(0xFF0F172A)),
+                  ),
+                );
+              }
+
+              return WorkerWalletScreen(workerId: workerId);
+            },
+          );
+        },
       ),
 
       // ==========================================
@@ -207,9 +315,9 @@ final routerProvider = Provider<GoRouter>((ref) {
       // ==========================================
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
-        path: '${AppRoutes.chatDetail}/:sessionId', // '/chats/room/:sessionId'
+        path: '${AppRoutes.chatDetail}/:sessionId',
         builder: (context, state) {
-          final sessionId = state.pathParameters['sessionId']!;
+          final sessionId = state.pathParameters['sessionId'] ?? '';
           final query = state.uri.queryParameters;
 
           final extraSession = state.extra is ChatSessionModel
@@ -248,7 +356,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
-        path: AppRoutes.support, // '/support'
+        path: AppRoutes.support,
         builder: (context, state) => const ChatDetailScreen(
           sessionId: 'new_admin',
           partnerId: 'admin',
@@ -261,12 +369,12 @@ final routerProvider = Provider<GoRouter>((ref) {
       // ==========================================
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
-        path: AppRoutes.notifications, // '/notifications'
+        path: AppRoutes.notifications,
         builder: (context, state) => const NotificationsScreen(),
       ),
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
-        path: AppRoutes.profileEdit, // '/profile/edit'
+        path: AppRoutes.profileEdit,
         builder: (context, state) => const ProfileEditScreen(),
       ),
 
@@ -318,4 +426,69 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
     ],
   );
+
+  ref.onDispose(() {
+    router.dispose();
+    refreshNotifier.dispose();
+  });
+
+  return router;
 });
+
+class _WorkerRouteNotFoundScreen extends StatelessWidget {
+  final String uri;
+  final bool isAuthenticated;
+
+  const _WorkerRouteNotFoundScreen({
+    required this.uri,
+    required this.isAuthenticated,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFFF8FAFC),
+      appBar: AppBar(title: const Text('Страница не найдена')),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.explore_off_outlined,
+                size: 52,
+                color: Color(0xFF94A3B8),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Маршрут не найден',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                kDebugMode ? uri : 'Запрошенная страница недоступна.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
+              ),
+              const SizedBox(height: 20),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF0F172A),
+                ),
+                onPressed: () => context.go(
+                  isAuthenticated ? AppRoutes.home : AppRoutes.login,
+                ),
+                child: Text(isAuthenticated ? 'На главную' : 'Ко входу'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -24,11 +25,21 @@ class ProfileUpdateResult {
 }
 
 // ==========================================
-// 1. FETCH WORKER PROFILE PROVIDER
+// 1. FETCH WORKER PROFILE PROVIDER (SESSION SCOPED)
 // ==========================================
 final workerProfileProvider = FutureProvider.autoDispose<WorkerProfileModel>((
   ref,
 ) async {
+  final isAuthenticated = ref.watch(isAuthenticatedProvider);
+  final userId = ref.watch(
+    currentUserProvider.select((u) => u?['id']?.toString().trim()),
+  );
+  ref.watch(authSessionEpochProvider);
+
+  if (!isAuthenticated || userId == null || userId.isEmpty) {
+    return Completer<WorkerProfileModel>().future;
+  }
+
   try {
     final api = ref.watch(apiClientProvider);
     final response = await api.dio.get('/workers/profile');
@@ -47,6 +58,7 @@ final customerProfileProvider = workerProfileProvider;
 // ==========================================
 final profileMutationProvider =
     StateNotifierProvider.autoDispose<ProfileMutationNotifier, bool>((ref) {
+      ref.watch(authSessionEpochProvider);
       return ProfileMutationNotifier(ref);
     });
 
@@ -70,43 +82,62 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
 
   /// Updates worker personal, legal, banking, professional, vehicle, and category details
   Future<ProfileUpdateResult> updateProfile(JsonMap payload) async {
+    if (state) {
+      throw ApiException('Сохранение уже выполняется');
+    }
+
+    final expectedUserId = _ref.read(currentUserProvider)?['id']?.toString();
+    final keepAliveLink = _ref.keepAlive();
     state = true;
+
     try {
       final api = _ref.read(apiClientProvider);
       final response = await api.dio.patch('/workers/profile', data: payload);
 
       _ref.invalidate(workerProfileProvider);
 
-      // Sync updated fields into currentUserProvider so Drawer & Header react immediately
+      // Sync updated fields into currentUserProvider & secure storage if still same user
       final currentUser = _ref.read(currentUserProvider);
-      if (currentUser != null) {
-        final updatedName = [
-          payload['lastName'] ?? currentUser['last_name'],
-          payload['firstName'] ?? currentUser['first_name'],
-          payload['middleName'] ?? currentUser['middle_name'],
-        ].where((s) => s != null && s.toString().trim().isNotEmpty).join(' ');
+      if (currentUser != null &&
+          (expectedUserId == null ||
+              currentUser['id']?.toString() == expectedUserId)) {
+        final effectiveLast = payload.containsKey('lastName')
+            ? payload['lastName']
+            : currentUser['last_name'];
+        final effectiveFirst = payload.containsKey('firstName')
+            ? payload['firstName']
+            : currentUser['first_name'];
+        final effectiveMiddle = payload.containsKey('middleName')
+            ? payload['middleName']
+            : currentUser['middle_name'];
 
-        _ref.read(currentUserProvider.notifier).state = {
-          ...currentUser,
+        final updatedName = [effectiveLast, effectiveFirst, effectiveMiddle]
+            .where((s) => s != null && s.toString().trim().isNotEmpty)
+            .map((s) => s.toString().trim())
+            .join(' ');
+
+        await _ref.read(authControllerProvider).updateCurrentUser({
           if (updatedName.isNotEmpty) 'name': updatedName,
-          if (payload['firstName'] != null) 'first_name': payload['firstName'],
-          if (payload['middleName'] != null)
+          if (payload.containsKey('firstName'))
+            'first_name': payload['firstName'],
+          if (payload.containsKey('middleName'))
             'middle_name': payload['middleName'],
-          if (payload['lastName'] != null) 'last_name': payload['lastName'],
-          if (payload['email'] != null) 'email': payload['email'],
-          if (payload['mobile'] != null) 'mobile': payload['mobile'],
-          if (payload['city'] != null) 'city': payload['city'],
-          if (payload['address'] != null) 'address': payload['address'],
-          if (payload['experience'] != null)
+          if (payload.containsKey('lastName')) 'last_name': payload['lastName'],
+          if (payload.containsKey('email')) 'email': payload['email'],
+          if (payload.containsKey('mobile')) 'mobile': payload['mobile'],
+          if (payload.containsKey('city')) 'city': payload['city'],
+          if (payload.containsKey('address')) 'address': payload['address'],
+          if (payload.containsKey('experience'))
             'experience': payload['experience'],
-          if (payload['description'] != null)
+          if (payload.containsKey('description'))
             'description': payload['description'],
-          if (payload['legalType'] != null) 'legal_type': payload['legalType'],
-          if (payload['inn'] != null) 'inn': payload['inn'],
-          if (payload['companyName'] != null)
+          if (payload.containsKey('legalType'))
+            'legal_type': payload['legalType'],
+          if (payload.containsKey('inn')) 'inn': payload['inn'],
+          if (payload.containsKey('companyName'))
             'company_name': payload['companyName'],
           if (payload['image'] != null) 'image': payload['image'],
-        };
+        });
       }
 
       final data = response.data is Map
@@ -119,8 +150,10 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
         phoneOtpSent: data['phoneOtpSent'] == true,
       );
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     } finally {
+      keepAliveLink.close();
       if (mounted) state = false;
     }
   }
@@ -131,6 +164,7 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
     required String target,
     required String otp,
   }) async {
+    final keepAliveLink = _ref.keepAlive();
     try {
       final api = _ref.read(apiClientProvider);
       await api.dio.post(
@@ -141,6 +175,8 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
       _ref.invalidate(workerProfileProvider);
     } catch (e) {
       throw ApiException.fromDioException(e);
+    } finally {
+      keepAliveLink.close();
     }
   }
 
@@ -162,8 +198,15 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
 
   /// Uploads avatar to MinIO, persists it via PATCH /workers/profile, and returns the public URL
   Future<String> uploadAndSetAvatar(File file) async {
+    if (state) {
+      throw ApiException('Загрузка фото уже выполняется');
+    }
+
+    final expectedUserId = _ref.read(currentUserProvider)?['id']?.toString();
+    final keepAliveLink = _ref.keepAlive();
     state = true;
     _ref.read(isAvatarUploadingProvider.notifier).state = true;
+
     try {
       final uploader = _ref.read(uploaderServiceProvider);
       final publicUrl = await uploader.uploadFileDirectly(
@@ -184,18 +227,21 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
       _ref.invalidate(workerProfileProvider);
 
       final currentUser = _ref.read(currentUserProvider);
-      if (currentUser != null) {
-        _ref.read(currentUserProvider.notifier).state = {
-          ...currentUser,
+      if (currentUser != null &&
+          (expectedUserId == null ||
+              currentUser['id']?.toString() == expectedUserId)) {
+        await _ref.read(authControllerProvider).updateCurrentUser({
           'image': publicUrl,
-        };
+        });
       }
 
       return publicUrl;
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     } finally {
       _ref.read(isAvatarUploadingProvider.notifier).state = false;
+      keepAliveLink.close();
       if (mounted) state = false;
     }
   }

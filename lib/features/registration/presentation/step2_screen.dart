@@ -44,18 +44,25 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
   @override
   void initState() {
     super.initState();
-    // Pre-fill from Riverpod state if returning from a future step
     final state = ref.read(registrationProvider);
     _legalType = state.legalType ?? LegalType.selfEmployed;
     if (state.inn != null) _innController.text = state.inn!;
     if (state.companyName != null) _companyController.text = state.companyName!;
     if (state.city != null) _cityController.text = state.city!;
     if (state.address != null) _addressController.text = state.address!;
-    if (state.experience != null)
+    if (state.experience != null) {
       _experienceController.text = state.experience!;
-    if (state.description != null)
+    }
+    if (state.description != null) {
       _descriptionController.text = state.description!;
+    }
     _hasVehicle = state.hasVehicle ?? false;
+    if (state.vehicleModel != null) {
+      _vehicleModelController.text = state.vehicleModel!;
+    }
+    if (state.vehicleNumber != null) {
+      _vehicleNumberController.text = state.vehicleNumber!;
+    }
     _selectedCategoryIds.addAll(state.selectedCategoryIds);
   }
 
@@ -72,9 +79,6 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
     super.dispose();
   }
 
-  // ==========================================
-  // HIERARCHICAL CATEGORY SELECTION LOGIC
-  // ==========================================
   void _toggleMainCategory(CategoryModel mainCat, bool? isChecked) {
     setState(() {
       if (isChecked == true) {
@@ -112,11 +116,19 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
     });
   }
 
-  // ==========================================
-  // SUBMIT HANDLER
-  // ==========================================
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
+    if (_isSubmitting) return;
+    FocusScope.of(context).unfocus();
+
+    if (!_formKey.currentState!.validate()) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Проверьте заполнение обязательных полей'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
 
     if (_selectedCategoryIds.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -128,7 +140,6 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
       return;
     }
 
-    // 1. Update the local Riverpod state so data is preserved for Step 3 & 4
     ref
         .read(registrationProvider.notifier)
         .updateStep2(
@@ -142,6 +153,12 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
           experience: _experienceController.text.trim(),
           description: _descriptionController.text.trim(),
           hasVehicle: _hasVehicle,
+          vehicleModel: _hasVehicle
+              ? _vehicleModelController.text.trim()
+              : null,
+          vehicleNumber: _hasVehicle
+              ? _vehicleNumberController.text.trim().toUpperCase()
+              : null,
         );
 
     ref
@@ -151,17 +168,11 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
     setState(() => _isSubmitting = true);
 
     try {
-      // 2. Submit Step 2 to backend
       await ref.read(registrationProvider.notifier).submitStep2ToServer();
 
-      // 3. Update local auth user state so if app reloads, it opens at Step 3
-      final currentUser = ref.read(currentUserProvider);
-      if (currentUser != null) {
-        ref.read(currentUserProvider.notifier).state = {
-          ...currentUser,
-          'onboardingStep': 3,
-        };
-      }
+      await ref.read(authControllerProvider).updateCurrentUser({
+        'onboardingStep': 3,
+      });
 
       if (mounted) {
         context.go(AppRoutes.workerStep3);
@@ -186,9 +197,6 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
     }
   }
 
-  // ==========================================
-  // CATEGORY TREE BUILDER
-  // ==========================================
   Widget _buildCategoryTree(List<CategoryModel> categories) {
     if (categories.isEmpty) {
       return const Padding(
@@ -258,10 +266,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
               value: allSubsSelected
                   ? true
                   : (someSubsSelected ? null : isMainSelected),
-              onChanged: (val) {
-                final shouldSelectAll = !allSubsSelected;
-                _toggleMainCategory(mainCat, shouldSelectAll);
-              },
+              onChanged: (_) => _toggleMainCategory(mainCat, !allSubsSelected),
             ),
             title: Text(
               mainCat.name,
@@ -288,7 +293,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
               final isSubSelected = _selectedCategoryIds.contains(subCat.id);
               return CheckboxListTile(
                 activeColor: const Color(0xFF0F172A),
-                contentPadding: const EdgeInsets.only(left: 32, right: 16),
+                contentPadding: const EdgeInsets.only(left: 28, right: 16),
                 dense: true,
                 title: Text(subCat.name),
                 value: isSubSelected,
@@ -310,6 +315,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
       labelText: label,
       hintText: hint,
       alignLabelWithHint: true,
+      errorMaxLines: 2,
       prefixIcon: Icon(icon, size: 20, color: const Color(0xFF64748B)),
       filled: true,
       fillColor: Colors.white,
@@ -342,6 +348,8 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
         elevation: 0,
         title: const Text(
           'Юридический профиль (Шаг 2/4)',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontWeight: FontWeight.bold,
             fontSize: 17,
@@ -349,337 +357,372 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
           ),
         ),
         automaticallyImplyLeading: false,
+        actions: [
+          IconButton(
+            tooltip: 'Выйти из аккаунта',
+            icon: const Icon(LucideIcons.log_out, color: Colors.red, size: 20),
+            onPressed: _isSubmitting
+                ? null
+                : () => ref.read(authControllerProvider).logout(context),
+          ),
+        ],
       ),
-      body: Form(
-        key: _formKey,
-        child: ListView(
-          padding: const EdgeInsets.all(24),
-          children: [
-            // ==========================================
-            // LEGAL STATUS SECTION
-            // ==========================================
-            const Text(
-              'Форма занятости',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF0F172A),
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Выберите ваш налоговый статус согласно законодательству РФ. Это потребуется для B2B выплат.',
-              style: TextStyle(
-                color: Colors.grey.shade600,
-                fontSize: 13,
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 16),
-
-            DropdownButtonFormField<LegalType>(
-              value: _legalType,
-              decoration: _inputDecoration(
-                label: 'Правовой статус *',
-                icon: LucideIcons.briefcase,
-              ),
-              items: const [
-                DropdownMenuItem(
-                  value: LegalType.selfEmployed,
-                  child: Text('Самозанятый (НПД)'),
+      body: SafeArea(
+        child: Form(
+          key: _formKey,
+          child: ListView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+            children: [
+              const Text(
+                'Форма занятости',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF0F172A),
                 ),
-                DropdownMenuItem(
-                  value: LegalType.ip,
-                  child: Text('ИП (Индивидуальный предприниматель)'),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Выберите ваш налоговый статус согласно законодательству РФ. Это потребуется для B2B выплат.',
+                style: TextStyle(
+                  color: Colors.grey.shade600,
+                  fontSize: 13,
+                  height: 1.4,
                 ),
-                DropdownMenuItem(
-                  value: LegalType.ooo,
-                  child: Text('ООО (Юридическое лицо)'),
+              ),
+              const SizedBox(height: 16),
+
+              DropdownButtonFormField<LegalType>(
+                initialValue: _legalType,
+                isExpanded: true,
+                decoration: _inputDecoration(
+                  label: 'Правовой статус *',
+                  icon: LucideIcons.briefcase,
                 ),
-              ],
-              onChanged: (val) {
-                if (val != null) {
-                  setState(() {
-                    _legalType = val;
-                    _innController.clear(); // Clear INN on type change because length validation changes
-                  });
-                }
-              },
-            ),
-            const SizedBox(height: 16),
+                items: const [
+                  DropdownMenuItem(
+                    value: LegalType.selfEmployed,
+                    child: Text(
+                      'Самозанятый (НПД)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  DropdownMenuItem(
+                    value: LegalType.ip,
+                    child: Text(
+                      'ИП (Индивидуальный предприниматель)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  DropdownMenuItem(
+                    value: LegalType.ooo,
+                    child: Text(
+                      'ООО (Юридическое лицо)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+                onChanged: (val) {
+                  if (val != null && val != _legalType) {
+                    setState(() {
+                      final oldWasOOO = _legalType == LegalType.ooo;
+                      final newIsOOO = val == LegalType.ooo;
+                      _legalType = val;
+                      if (oldWasOOO != newIsOOO) {
+                        _innController.clear();
+                      }
+                    });
+                  }
+                },
+              ),
+              const SizedBox(height: 16),
 
-            TextFormField(
-              controller: _innController,
-              keyboardType: TextInputType.number,
-              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              maxLength: innLength,
-              decoration: _inputDecoration(
-                label: 'ИНН *',
-                hint: isOOO ? '10 цифр' : '12 цифр',
-                icon: LucideIcons.file_text,
-              ).copyWith(counterText: ''),
-              validator: (val) {
-                if (val == null || val.isEmpty) return 'Введите ИНН';
-                if (val.length != innLength)
-                  return 'ИНН должен содержать $innLength цифр';
-                return null;
-              },
-            ),
-            const SizedBox(height: 16),
-
-            if (_legalType != LegalType.selfEmployed) ...[
               TextFormField(
-                controller: _companyController,
+                controller: _innController,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                maxLength: innLength,
+                decoration: _inputDecoration(
+                  label: 'ИНН *',
+                  hint: isOOO ? '10 цифр' : '12 цифр',
+                  icon: LucideIcons.file_text,
+                ).copyWith(counterText: ''),
+                validator: (val) {
+                  if (val == null || val.trim().isEmpty) return 'Введите ИНН';
+                  if (val.trim().length != innLength) {
+                    return 'ИНН должен содержать $innLength цифр';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 16),
+
+              if (_legalType != LegalType.selfEmployed) ...[
+                TextFormField(
+                  controller: _companyController,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: _inputDecoration(
+                    label: _legalType == LegalType.ip
+                        ? 'Полное наименование ИП *'
+                        : 'Название ООО *',
+                    hint: _legalType == LegalType.ip
+                        ? 'ИП Иванов Иван Иванович'
+                        : 'ООО "Ромашка"',
+                    icon: LucideIcons.building,
+                  ),
+                  validator: (val) => val == null || val.trim().isEmpty
+                      ? 'Обязательное поле'
+                      : null,
+                ),
+                const SizedBox(height: 16),
+              ],
+
+              const SizedBox(height: 16),
+
+              const Text(
+                'Основная информация',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _cityController,
                 textCapitalization: TextCapitalization.words,
                 decoration: _inputDecoration(
-                  label: _legalType == LegalType.ip
-                      ? 'Полное наименование ИП *'
-                      : 'Название ООО *',
-                  hint: _legalType == LegalType.ip
-                      ? 'ИП Иванов Иван Иванович'
-                      : 'ООО "Ромашка"',
-                  icon: LucideIcons.building,
+                  label: 'Город *',
+                  hint: 'Например: Москва',
+                  icon: LucideIcons.building_complex,
                 ),
-                validator: (val) => val == null || val.trim().isEmpty
-                    ? 'Обязательное поле'
+                validator: (v) =>
+                    v == null || v.trim().isEmpty ? 'Укажите город' : null,
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _addressController,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: _inputDecoration(
+                  label: 'Адрес проживания / Офиса *',
+                  hint: 'Улица, дом',
+                  icon: LucideIcons.map_pin,
+                ),
+                validator: (v) =>
+                    v == null || v.trim().isEmpty ? 'Укажите адрес' : null,
+              ),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _experienceController,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                decoration: _inputDecoration(
+                  label: 'Опыт работы (полных лет) *',
+                  hint: 'Например: 3',
+                  icon: LucideIcons.calendar,
+                ),
+                validator: (v) {
+                  if (v == null || v.trim().isEmpty) {
+                    return 'Укажите опыт работы';
+                  }
+                  final parsed = int.tryParse(v.trim());
+                  if (parsed == null || parsed < 0) {
+                    return 'Введите корректное число';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 16),
+
+              TextFormField(
+                controller: _descriptionController,
+                maxLines: 3,
+                minLines: 2,
+                maxLength: 1000,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: _inputDecoration(
+                  label: 'О себе и своем опыте *',
+                  hint: 'Расскажите о своих навыках, инструментах и выполненных работах...',
+                  icon: LucideIcons.clipboard_list,
+                ),
+                validator: (v) => v == null || v.trim().length < 10
+                    ? 'Напишите подробнее (минимум 10 символов)'
                     : null,
               ),
-            ],
+              const SizedBox(height: 12),
 
-            const SizedBox(height: 32),
-
-            // ==========================================
-            // PROFESSIONAL DETAILS SECTION
-            // ==========================================
-            const Text(
-              'Основная информация',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF0F172A),
-              ),
-            ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _cityController,
-              textCapitalization: TextCapitalization.words,
-              decoration: _inputDecoration(
-                label: 'Город *',
-                hint: 'Например: Москва',
-                icon: LucideIcons.building_complex,
-              ),
-              validator: (v) =>
-                  v == null || v.trim().isEmpty ? 'Укажите город' : null,
-            ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _addressController,
-              textCapitalization: TextCapitalization.sentences,
-              decoration: _inputDecoration(
-                label: 'Адрес проживания / Офиса *',
-                hint: 'Улица, дом',
-                icon: LucideIcons.map_pin,
-              ),
-              validator: (v) =>
-                  v == null || v.trim().isEmpty ? 'Укажите адрес' : null,
-            ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _experienceController,
-              keyboardType: TextInputType.number,
-              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              decoration: _inputDecoration(
-                label: 'Опыт работы (полных лет) *',
-                hint: 'Например: 3',
-                icon: LucideIcons.calendar,
-              ),
-              validator: (v) {
-                if (v == null || v.trim().isEmpty) return 'Укажите опыт работы';
-                final parsed = int.tryParse(v.trim());
-                if (parsed == null || parsed < 0) {
-                  return 'Введите корректное число';
-                }
-                return null;
-              },
-            ),
-            const SizedBox(height: 16),
-
-            TextFormField(
-              controller: _descriptionController,
-              maxLines: 3,
-              minLines: 2,
-              maxLength: 1000,
-              textCapitalization: TextCapitalization.sentences,
-              decoration: _inputDecoration(
-                label: 'О себе и своем опыте (обязательно)',
-                hint: 'Расскажите о своих навыках, инструментах и выполненных работах...',
-                icon: LucideIcons.clipboard_list,
-              ),
-              validator: (v) => v == null || v.trim().length < 10
-                  ? 'Напишите подробнее (минимум 10 символов)'
-                  : null,
-            ),
-            const SizedBox(height: 12),
-
-            // Vehicle Switch & Conditional Inputs
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: const Color(0xFFE2E8F0)),
-              ),
-              child: SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                activeColor: const Color(0xFF0F172A),
-                title: const Text(
-                  'Есть личный автомобиль',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF0F172A),
-                  ),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 8,
                 ),
-                subtitle: const Text(
-                  'Позволяет брать заказы с выездом и доставкой',
-                  style: TextStyle(fontSize: 12.5),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
                 ),
-                value: _hasVehicle,
-                onChanged: (val) => setState(() => _hasVehicle = val),
-              ),
-            ),
-            if (_hasVehicle) ...[
-              const SizedBox(height: 14),
-              TextFormField(
-                controller: _vehicleModelController,
-                textCapitalization: TextCapitalization.words,
-                decoration: _inputDecoration(
-                  label: 'Марка и модель авто *',
-                  hint: 'Например: Lada Largus / ГАЗель Next',
-                  icon: LucideIcons.car,
-                ),
-                validator: (v) {
-                  if (_hasVehicle && (v == null || v.trim().isEmpty)) {
-                    return 'Укажите марку и модель авто';
-                  }
-                  return null;
-                },
-              ),
-              const SizedBox(height: 14),
-              TextFormField(
-                controller: _vehicleNumberController,
-                textCapitalization: TextCapitalization.characters,
-                decoration: _inputDecoration(
-                  label: 'Госномер авто *',
-                  hint: 'Например: А123ВС 77',
-                  icon: LucideIcons.hash,
-                ),
-                validator: (v) {
-                  if (_hasVehicle && (v == null || v.trim().isEmpty)) {
-                    return 'Укажите госномер автомобиля';
-                  }
-                  return null;
-                },
-              ),
-            ],
-
-            const SizedBox(height: 28),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Категории услуг *',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF0F172A),
-                  ),
-                ),
-                if (_selectedCategoryIds.isNotEmpty)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
+                child: SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  activeThumbColor: Colors.white,
+                  activeTrackColor: const Color(0xFF0F172A),
+                  title: const Text(
+                    'Есть личный автомобиль',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF0F172A),
                     ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF2563EB).withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
+                  ),
+                  subtitle: const Text(
+                    'Позволяет брать заказы с выездом и доставкой',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  value: _hasVehicle,
+                  onChanged: (val) => setState(() => _hasVehicle = val),
+                ),
+              ),
+              if (_hasVehicle) ...[
+                const SizedBox(height: 14),
+                TextFormField(
+                  controller: _vehicleModelController,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: _inputDecoration(
+                    label: 'Марка и модель авто *',
+                    hint: 'Например: Lada Largus / ГАЗель Next',
+                    icon: LucideIcons.car,
+                  ),
+                  validator: (v) {
+                    if (_hasVehicle && (v == null || v.trim().isEmpty)) {
+                      return 'Укажите марку и модель авто';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 14),
+                TextFormField(
+                  controller: _vehicleNumberController,
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: _inputDecoration(
+                    label: 'Госномер авто *',
+                    hint: 'Например: А123ВС 77',
+                    icon: LucideIcons.hash,
+                  ),
+                  validator: (v) {
+                    if (_hasVehicle && (v == null || v.trim().isEmpty)) {
+                      return 'Укажите госномер автомобиля';
+                    }
+                    return null;
+                  },
+                ),
+              ],
+
+              const SizedBox(height: 28),
+              Row(
+                children: [
+                  const Expanded(
                     child: Text(
-                      'Выбрано: ${_selectedCategoryIds.length}',
-                      style: const TextStyle(
-                        color: Color(0xFF2563EB),
+                      'Категории услуг *',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 18,
                         fontWeight: FontWeight.bold,
-                        fontSize: 12.5,
+                        color: Color(0xFF0F172A),
                       ),
                     ),
                   ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Отметьте категории и подкатегории, по которым вы готовы принимать заказы',
-              style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
-            ),
-            const SizedBox(height: 12),
-
-            categoriesAsync.when(
-              loading: () => const Padding(
-                padding: EdgeInsets.symmetric(vertical: 32),
-                child: Center(child: CircularProgressIndicator()),
-              ),
-              error: (err, _) => Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                child: Column(
-                  children: [
-                    Text(
-                      'Не удалось загрузить категории: $err',
-                      style: const TextStyle(color: Colors.red),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 8),
-                    OutlinedButton.icon(
-                      onPressed: () => ref.refresh(categoriesTreeProvider),
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('Повторить'),
+                  if (_selectedCategoryIds.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2563EB).withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        'Выбрано: ${_selectedCategoryIds.length}',
+                        style: const TextStyle(
+                          color: Color(0xFF2563EB),
+                          fontWeight: FontWeight.bold,
+                          fontSize: 12.5,
+                        ),
+                      ),
                     ),
                   ],
-                ),
+                ],
               ),
-              data: _buildCategoryTree,
-            ),
+              const SizedBox(height: 6),
+              Text(
+                'Отметьте категории и подкатегории, по которым вы готовы принимать заказы',
+                style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
+              ),
+              const SizedBox(height: 12),
 
-            const SizedBox(height: 28),
-            SizedBox(
-              height: 54,
-              child: ElevatedButton(
-                onPressed: _isSubmitting ? null : _submit,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF0F172A),
-                  foregroundColor: Colors.white,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
+              categoriesAsync.when(
+                loading: () => const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 32),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+                error: (err, _) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  child: Column(
+                    children: [
+                      Text(
+                        'Не удалось загрузить категории: $err',
+                        style: const TextStyle(color: Colors.red),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 8),
+                      OutlinedButton.icon(
+                        onPressed: () => ref.invalidate(categoriesTreeProvider),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Повторить'),
+                      ),
+                    ],
                   ),
                 ),
-                child: _isSubmitting
-                    ? const SizedBox(
-                        height: 22,
-                        width: 22,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2.5,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Text(
-                        'Продолжить',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
+                data: _buildCategoryTree,
               ),
-            ),
-            const SizedBox(height: 24),
-          ],
+
+              const SizedBox(height: 28),
+              SizedBox(
+                height: 54,
+                child: ElevatedButton(
+                  onPressed: _isSubmitting ? null : _submit,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF0F172A),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  ),
+                  child: _isSubmitting
+                      ? const SizedBox(
+                          height: 22,
+                          width: 22,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.5,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Text(
+                          'Продолжить',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                ),
+              ),
+              const SizedBox(height: 24),
+            ],
+          ),
         ),
       ),
     );

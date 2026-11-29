@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../../registration/data/category_model.dart';
 import '../../registration/providers/registration_provider.dart';
@@ -58,13 +59,14 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
 
   bool _isLoadingProfile = true;
   bool _isUploadingAvatar = false;
+  String? _loadErrorMessage;
   String? _errorMessage;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _loadWorkerProfile();
+      if (mounted) _loadWorkerProfile();
     });
   }
 
@@ -92,7 +94,10 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
   // 1. FETCH INITIAL WORKER PROFILE VIA PROVIDER
   // ==========================================
   Future<void> _loadWorkerProfile() async {
-    setState(() => _isLoadingProfile = true);
+    setState(() {
+      _isLoadingProfile = true;
+      _loadErrorMessage = null;
+    });
 
     try {
       final profile = await ref
@@ -113,7 +118,6 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
           .toString()
           .trim();
 
-      // Split full name if first/last names were not stored separately yet
       if (firstName.isEmpty && lastName.isEmpty) {
         final fullName = (profile.name ?? cachedUser['name'] ?? '')
             .toString()
@@ -135,11 +139,10 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       _avatarUrl = profile.image ?? cachedUser['image']?.toString();
 
       final rawGender = profile.gender?.toUpperCase();
-      if (rawGender == 'MALE' || rawGender == 'FEMALE') {
-        _gender = rawGender;
-      }
+      _gender = (rawGender == 'MALE' || rawGender == 'FEMALE')
+          ? rawGender
+          : null;
 
-      // Legal & Banking
       switch (profile.legalType.toUpperCase()) {
         case 'IP':
           _legalType = LegalType.ip;
@@ -159,7 +162,6 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       _correspondentAccountController.text =
           (profile.correspondentAccount ?? '').trim();
 
-      // Professional & Vehicle
       _cityController.text = (profile.city ?? '').trim();
       _addressController.text = (profile.address ?? '').trim();
       _experienceController.text = (profile.experience ?? '').trim();
@@ -174,21 +176,11 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
         ..addAll(profile.categoryIds);
     } on ApiException catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Не удалось загрузить профиль: ${e.message}'),
-            backgroundColor: Colors.red,
-          ),
-        );
+        _loadErrorMessage = e.message;
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Ошибка загрузки профиля: $e'),
-            backgroundColor: Colors.red,
-          ),
-        );
+        _loadErrorMessage = 'Ошибка загрузки профиля: $e';
       }
     } finally {
       if (mounted) setState(() => _isLoadingProfile = false);
@@ -238,14 +230,16 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       ),
     );
 
-    if (source == null) return;
+    if (source == null || !mounted) return;
+
+    final previousLocalFile = _localAvatarFile;
 
     try {
       final XFile? picked = await _picker.pickImage(
         source: source,
         imageQuality: 80,
       );
-      if (picked == null) return;
+      if (picked == null || !mounted) return;
 
       final file = File(picked.path);
 
@@ -259,9 +253,13 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
           .uploadAndSetAvatar(file);
 
       if (!mounted) return;
-      setState(() => _avatarUrl = uploadedUrl);
+      setState(() {
+        _avatarUrl = uploadedUrl;
+        _localAvatarFile = null;
+      });
     } on ApiException catch (e) {
       if (mounted) {
+        setState(() => _localAvatarFile = previousLocalFile);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Ошибка загрузки фото: ${e.message}'),
@@ -271,6 +269,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       }
     } catch (e) {
       if (mounted) {
+        setState(() => _localAvatarFile = previousLocalFile);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Ошибка загрузки фото: $e'),
@@ -327,7 +326,17 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
   // 4. SAVE PROFILE VIA PROVIDER
   // ==========================================
   Future<void> _saveProfile() async {
-    if (!_formKey.currentState!.validate()) return;
+    FocusScope.of(context).unfocus();
+
+    if (!_formKey.currentState!.validate()) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Проверьте заполнение обязательных полей'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
 
     if (_selectedCategoryIds.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -352,14 +361,12 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       final correspondentAccount = _correspondentAccountController.text.trim();
 
       final payload = <String, dynamic>{
-        // Personal Info
         'firstName': firstName,
         'middleName': middleName.isEmpty ? null : middleName,
         'lastName': lastName,
         if (_gender != null) 'gender': _gender,
-        if (_avatarUrl != null && _avatarUrl!.isNotEmpty) 'image': _avatarUrl,
-
-        // Legal & Russian Banking Details
+        if (_avatarUrl != null && _avatarUrl!.trim().isNotEmpty)
+          'image': _avatarUrl!.trim(),
         'legalType': _legalType.toBackendString(),
         'inn': _innController.text.trim(),
         'companyName': _legalType != LegalType.selfEmployed
@@ -371,8 +378,6 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
         'correspondentAccount': correspondentAccount.isEmpty
             ? null
             : correspondentAccount,
-
-        // Professional & Vehicle Info
         'city': _cityController.text.trim(),
         'address': _addressController.text.trim(),
         'experience': _experienceController.text.trim(),
@@ -414,6 +419,16 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
   // ==========================================
   // UI HELPERS
   // ==========================================
+  Widget _buildAvatarFallback() {
+    return Container(
+      width: 96,
+      height: 96,
+      color: const Color(0xFFE2E8F0),
+      alignment: Alignment.center,
+      child: const Icon(LucideIcons.user, size: 40, color: Color(0xFF64748B)),
+    );
+  }
+
   InputDecoration _inputDecoration({
     required String label,
     String? hint,
@@ -423,6 +438,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       labelText: label,
       hintText: hint,
       alignLabelWithHint: true,
+      errorMaxLines: 2,
       prefixIcon: Icon(icon, size: 20, color: const Color(0xFF64748B)),
       filled: true,
       fillColor: Colors.white,
@@ -537,7 +553,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
               final isSubSelected = _selectedCategoryIds.contains(subCat.id);
               return CheckboxListTile(
                 activeColor: const Color(0xFF0F172A),
-                contentPadding: const EdgeInsets.only(left: 32, right: 16),
+                contentPadding: const EdgeInsets.only(left: 28, right: 16),
                 dense: true,
                 title: Text(subCat.name),
                 value: isSubSelected,
@@ -550,6 +566,40 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
     );
   }
 
+  Widget _buildLoadErrorState() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              LucideIcons.circle_alert,
+              size: 44,
+              color: Color(0xFFEF4444),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              _loadErrorMessage ?? 'Не удалось загрузить профиль',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Color(0xFF475569), fontSize: 14),
+            ),
+            const SizedBox(height: 18),
+            ElevatedButton.icon(
+              onPressed: _loadWorkerProfile,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF0F172A),
+                foregroundColor: Colors.white,
+              ),
+              icon: const Icon(LucideIcons.refresh_cw, size: 16),
+              label: const Text('Повторить'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   // ==========================================
   // BUILD METHOD
   // ==========================================
@@ -557,8 +607,8 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
   Widget build(BuildContext context) {
     final categoriesAsync = ref.watch(categoriesTreeProvider);
     final isMutating = ref.watch(profileMutationProvider);
-    final hasNetworkAvatar =
-        _avatarUrl != null && _avatarUrl!.trim().isNotEmpty;
+    final avatarUrl = _avatarUrl?.trim() ?? '';
+    final hasNetworkAvatar = avatarUrl.isNotEmpty;
     final isOOO = _legalType == LegalType.ooo;
     final innLength = isOOO ? 10 : 12;
 
@@ -570,10 +620,18 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
-          onPressed: () => context.pop(),
+          onPressed: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go(AppRoutes.home);
+            }
+          },
         ),
         title: const Text(
           'Редактировать профиль',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontWeight: FontWeight.bold,
             fontSize: 18,
@@ -585,11 +643,18 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
           ? const Center(
               child: CircularProgressIndicator(color: Color(0xFF0F172A)),
             )
+          : _loadErrorMessage != null
+          ? _buildLoadErrorState()
           : SafeArea(
               child: Form(
                 key: _formKey,
                 child: ListView(
-                  padding: const EdgeInsets.all(24),
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 20,
+                  ),
                   children: [
                     // ==========================================
                     // AVATAR PICKER HEADER
@@ -604,35 +669,36 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                               width: 96,
                               height: 96,
                               decoration: BoxDecoration(
-                                color: const Color(0xFFE2E8F0),
                                 shape: BoxShape.circle,
                                 border: Border.all(
                                   color: Colors.white,
                                   width: 3,
                                 ),
-                                image: _localAvatarFile != null
-                                    ? DecorationImage(
-                                        image: FileImage(_localAvatarFile!),
+                              ),
+                              child: ClipOval(
+                                child: _localAvatarFile != null
+                                    ? Image.file(
+                                        _localAvatarFile!,
+                                        width: 96,
+                                        height: 96,
+                                        cacheWidth: 256,
                                         fit: BoxFit.cover,
                                       )
-                                    : (hasNetworkAvatar
-                                          ? DecorationImage(
-                                              image: CachedNetworkImageProvider(
-                                                _avatarUrl!,
-                                              ),
-                                              fit: BoxFit.cover,
-                                            )
-                                          : null),
+                                    : hasNetworkAvatar
+                                    ? CachedNetworkImage(
+                                        imageUrl: avatarUrl,
+                                        width: 96,
+                                        height: 96,
+                                        memCacheWidth: 256,
+                                        memCacheHeight: 256,
+                                        fit: BoxFit.cover,
+                                        placeholder: (_, __) =>
+                                            _buildAvatarFallback(),
+                                        errorWidget: (_, __, ___) =>
+                                            _buildAvatarFallback(),
+                                      )
+                                    : _buildAvatarFallback(),
                               ),
-                              child:
-                                  (_localAvatarFile == null &&
-                                      !hasNetworkAvatar)
-                                  ? const Icon(
-                                      LucideIcons.user,
-                                      size: 40,
-                                      color: Color(0xFF64748B),
-                                    )
-                                  : null,
                             ),
                             if (_isUploadingAvatar)
                               Positioned.fill(
@@ -720,15 +786,27 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 14),
                     DropdownButtonFormField<String>(
                       initialValue: _gender,
+                      isExpanded: true,
                       decoration: _inputDecoration(
                         label: 'Пол (необязательно)',
                         icon: LucideIcons.users,
                       ),
                       items: const [
-                        DropdownMenuItem(value: 'MALE', child: Text('Мужской')),
+                        DropdownMenuItem(
+                          value: 'MALE',
+                          child: Text(
+                            'Мужской',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                         DropdownMenuItem(
                           value: 'FEMALE',
-                          child: Text('Женский'),
+                          child: Text(
+                            'Женский',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                       ],
                       onChanged: (val) => setState(() => _gender = val),
@@ -750,6 +828,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 16),
                     DropdownButtonFormField<LegalType>(
                       initialValue: _legalType,
+                      isExpanded: true,
                       decoration: _inputDecoration(
                         label: 'Правовой статус *',
                         icon: LucideIcons.briefcase,
@@ -757,15 +836,27 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       items: const [
                         DropdownMenuItem(
                           value: LegalType.selfEmployed,
-                          child: Text('Самозанятый (НПД)'),
+                          child: Text(
+                            'Самозанятый (НПД)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                         DropdownMenuItem(
                           value: LegalType.ip,
-                          child: Text('ИП (Индивидуальный предприниматель)'),
+                          child: Text(
+                            'ИП (Индивидуальный предприниматель)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                         DropdownMenuItem(
                           value: LegalType.ooo,
-                          child: Text('ООО (Юридическое лицо)'),
+                          child: Text(
+                            'ООО (Юридическое лицо)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                       ],
                       onChanged: (val) {
@@ -774,7 +865,6 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                             final oldWasOOO = _legalType == LegalType.ooo;
                             final newIsOOO = val == LegalType.ooo;
                             _legalType = val;
-                            // Clear INN only if switching between 10-digit (OOO) and 12-digit (IP/Self-Employed)
                             if (oldWasOOO != newIsOOO) {
                               _innController.clear();
                             }
@@ -884,7 +974,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       maxLength: 20,
                       decoration: _inputDecoration(
-                        label: 'Корреспондентский счет (к/с) *',
+                        label: 'Корр. счет (к/с) *',
                         hint: '20 цифр (начинается с 301)',
                         icon: LucideIcons.arrow_right_left,
                       ).copyWith(counterText: ''),
@@ -1047,17 +1137,21 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     // CATEGORIES
                     // ==========================================
                     Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text(
-                          'Категории услуг *',
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.bold,
-                            color: Color(0xFF0F172A),
+                        const Expanded(
+                          child: Text(
+                            'Категории услуг *',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF0F172A),
+                            ),
                           ),
                         ),
-                        if (_selectedCategoryIds.isNotEmpty)
+                        if (_selectedCategoryIds.isNotEmpty) ...[
+                          const SizedBox(width: 8),
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
@@ -1077,6 +1171,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                               ),
                             ),
                           ),
+                        ],
                       ],
                     ),
                     const SizedBox(height: 6),

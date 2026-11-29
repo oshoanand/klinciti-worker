@@ -6,6 +6,7 @@ import '../../../core/socket/socket_service.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../data/chat_repository.dart';
 import '../data/models/chat_message_model.dart';
+import 'chat_sessions_provider.dart';
 
 final chatMessagesProvider = AsyncNotifierProvider.family
     .autoDispose<ChatMessagesNotifier, List<ChatMessageModel>, String>(() {
@@ -14,46 +15,63 @@ final chatMessagesProvider = AsyncNotifierProvider.family
 
 class ChatMessagesNotifier
     extends AutoDisposeFamilyAsyncNotifier<List<ChatMessageModel>, String> {
-  late SocketService _socket;
+  SocketService? _socket;
+  String? _activeUserId;
   bool _hasMore = true;
   bool _isLoadingMore = false;
+  int _generation = 0;
   final int _limit = 50;
 
   @override
   Future<List<ChatMessageModel>> build(String arg) async {
-    _socket = ref.watch(socketServiceProvider);
+    final gen = ++_generation;
+
+    // Rebuild & wipe cached thread on logout, login, or account switch
+    final isAuthenticated = ref.watch(isAuthenticatedProvider);
+    final userId = ref.watch(
+      currentUserProvider.select((u) => u?['id']?.toString().trim()),
+    );
+    ref.watch(authSessionEpochProvider);
+
     _hasMore = true;
     _isLoadingMore = false;
 
-    // Setup socket listeners for real-time events
-    _socket.listen('receive_message', _onReceiveMessage);
-    _socket.listen('message_confirmed', _onMessageConfirmed);
-    _socket.listen('messages_read_by_recipient', _onMessagesReadByRecipient);
-    _socket.listen('read_status_synced', _onReadStatusSynced);
+    if (!isAuthenticated || userId == null || userId.isEmpty) {
+      _activeUserId = null;
+      _socket = null;
+      _hasMore = false;
+      return const [];
+    }
 
-    // ✅ FIX: Pass the exact callback functions so we don't wipe ChatSessionsNotifier's listeners
+    _activeUserId = userId;
+    final socket = ref.watch(socketServiceProvider);
+    _socket = socket;
+
+    socket.listen('receive_message', _onReceiveMessage);
+    socket.listen('message_confirmed', _onMessageConfirmed);
+    socket.listen('messages_read_by_recipient', _onMessagesReadByRecipient);
+    socket.listen('read_status_synced', _onReadStatusSynced);
+
     ref.onDispose(() {
-      _socket.stopListening('receive_message', _onReceiveMessage);
-      _socket.stopListening('message_confirmed', _onMessageConfirmed);
-      _socket.stopListening(
+      _generation++;
+      socket.stopListening('receive_message', _onReceiveMessage);
+      socket.stopListening('message_confirmed', _onMessageConfirmed);
+      socket.stopListening(
         'messages_read_by_recipient',
         _onMessagesReadByRecipient,
       );
-      _socket.stopListening('read_status_synced', _onReadStatusSynced);
+      socket.stopListening('read_status_synced', _onReadStatusSynced);
     });
 
-    return _fetchMessages(offset: 0);
+    final messages = await _fetchMessages(offset: 0);
+    if (gen != _generation) return const [];
+    return messages;
   }
 
   Future<List<ChatMessageModel>> _fetchMessages({required int offset}) async {
-    // ✅ FIX: Do not wrap in `throw AsyncValue.error(e, st)`—AsyncNotifier automatically catches and wraps exceptions
     final messages = await ref
         .read(chatRepositoryProvider)
-        .fetchMessages(
-          arg, // sessionId passed as 'arg'
-          limit: _limit,
-          offset: offset,
-        );
+        .fetchMessages(arg, limit: _limit, offset: offset);
 
     if (messages.length < _limit) {
       _hasMore = false;
@@ -61,26 +79,76 @@ class ChatMessagesNotifier
     return messages;
   }
 
+  String? _placeholderPartnerId() {
+    if (!arg.startsWith('new_')) return null;
+    final stripped = arg
+        .replaceFirst(RegExp(r'^new_admin_?'), '')
+        .replaceFirst(RegExp(r'^new_'), '')
+        .trim();
+    return stripped.isEmpty ? null : stripped;
+  }
+
+  bool _belongsToThisThread(ChatMessageModel msg) {
+    if (msg.chatSessionId == arg) return true;
+    if (!arg.startsWith('new_')) return false;
+
+    final expectedPartnerId = _placeholderPartnerId();
+    if (expectedPartnerId != null && expectedPartnerId != 'admin') {
+      return msg.senderId == expectedPartnerId || msg.senderId == _activeUserId;
+    }
+
+    return msg.senderId == _activeUserId ||
+        (state.valueOrNull?.any((m) => m.id.startsWith('temp_')) ?? false);
+  }
+
+  void _upsertIncomingMessage(ChatMessageModel msg) {
+    if (!state.hasValue) return;
+
+    final currentMessages = state.value!;
+    if (currentMessages.any((m) => m.id == msg.id)) return;
+
+    final tempMessageIndex = currentMessages.indexWhere(
+      (m) =>
+          (m.isSending == true || m.id.startsWith('temp_')) &&
+          m.senderId == msg.senderId &&
+          (m.text ?? '').trim() == (msg.text ?? '').trim() &&
+          (m.imageUrl ?? '') == (msg.imageUrl ?? ''),
+    );
+
+    if (tempMessageIndex != -1) {
+      final updatedList = List<ChatMessageModel>.from(currentMessages);
+      updatedList[tempMessageIndex] = msg;
+      state = AsyncValue.data(updatedList);
+    } else {
+      state = AsyncValue.data([msg, ...currentMessages]);
+    }
+  }
+
   // ==========================================================
   // PAGINATION (LOAD OLDER MESSAGES)
   // ==========================================================
   Future<void> loadMore() async {
-    if (!_hasMore || _isLoadingMore || !state.hasValue || arg == 'new_admin') {
+    if (!_hasMore ||
+        _isLoadingMore ||
+        !state.hasValue ||
+        _activeUserId == null ||
+        arg.startsWith('new_')) {
       return;
     }
 
+    final gen = _generation;
     _isLoadingMore = true;
 
     try {
       final currentList = state.value!;
-      // ✅ FIX: Calculate exact offset from confirmed messages so newly sent/received messages don't shift pagination
       final confirmedCount = currentList
           .where((m) => !m.id.startsWith('temp_'))
           .length;
 
       final olderMessages = await _fetchMessages(offset: confirmedCount);
+      if (gen != _generation || !state.hasValue) return;
 
-      if (olderMessages.isNotEmpty && state.hasValue) {
+      if (olderMessages.isNotEmpty) {
         final existingIds = state.value!.map((m) => m.id).toSet();
         final uniqueOlder = olderMessages
             .where((m) => !existingIds.contains(m.id))
@@ -91,13 +159,14 @@ class ChatMessagesNotifier
     } catch (e) {
       log('LoadMore Messages Error: $e');
     } finally {
-      _isLoadingMore = false;
+      if (gen == _generation) {
+        _isLoadingMore = false;
+      }
     }
   }
 
   // ==========================================================
   // SEND MESSAGE (OPTIMISTIC UI + HTTP POST)
-  // Returns the real sessionId (useful when upgrading 'new_admin')
   // ==========================================================
   Future<String?> sendMessage({
     required String text,
@@ -107,15 +176,14 @@ class ChatMessagesNotifier
     final trimmedText = text.trim();
     final hasImage = imageUrl != null && imageUrl.isNotEmpty;
 
-    if (trimmedText.isEmpty && !hasImage) {
+    if ((trimmedText.isEmpty && !hasImage) || _activeUserId == null) {
       return null;
     }
 
-    final currentUserId =
-        ref.read(currentUserProvider)?['id']?.toString() ?? '';
-    final tempId = 'temp_${DateTime.now().millisecondsSinceEpoch}';
+    final gen = _generation;
+    final currentUserId = _activeUserId!;
+    final tempId = 'temp_${DateTime.now().microsecondsSinceEpoch}';
 
-    // 1. Create a temporary optimistic message
     final tempMessage = ChatMessageModel(
       id: tempId,
       chatSessionId: arg,
@@ -128,14 +196,11 @@ class ChatMessagesNotifier
       isFailed: false,
     );
 
-    // 2. Instantly prepend to UI
     if (state.hasValue) {
       state = AsyncValue.data([tempMessage, ...state.value!]);
     }
 
     try {
-      // 3. Delegate to ChatRepository.sendMessage (POST /chats/messages)
-      // Note: Backend POST /chats/messages already saves to DB and emits 'receive_message' via Socket.IO
       final result = await ref
           .read(chatRepositoryProvider)
           .sendMessage(
@@ -148,17 +213,25 @@ class ChatMessagesNotifier
       final realSessionId = result.sessionId;
       final newMessage = result.message;
 
-      // 4. Confirm the message in local state (Swap tempId with real UUID)
+      if (arg.startsWith('new_') && !realSessionId.startsWith('new_')) {
+        ref
+            .read(chatSessionsProvider.notifier)
+            .upgradePlaceholderSession(
+              partnerId: receiverId,
+              realSessionId: realSessionId,
+              lastMessage: trimmedText.isNotEmpty ? trimmedText : '📷 Фото',
+            );
+      }
+
+      if (gen != _generation) return realSessionId;
+
       if (state.hasValue) {
         final currentMessages = state.value!;
-
-        // Check if Socket 'receive_message' already swapped/inserted this message while HTTP was in flight
         final alreadyConfirmedBySocket = currentMessages.any(
           (m) => m.id == newMessage.id,
         );
 
         if (alreadyConfirmedBySocket) {
-          // Remove the leftover temp message if socket already inserted the real one
           final cleanedList = currentMessages
               .where((m) => m.id != tempId)
               .toList();
@@ -175,8 +248,7 @@ class ChatMessagesNotifier
     } catch (e) {
       log('❌ Failed to send message: $e');
 
-      // Mark optimistic bubble as failed in UI
-      if (state.hasValue) {
+      if (gen == _generation && state.hasValue) {
         final updatedList = state.value!.map((msg) {
           if (msg.id == tempId) {
             return msg.copyWith(isFailed: true, isSending: false);
@@ -185,7 +257,7 @@ class ChatMessagesNotifier
         }).toList();
         state = AsyncValue.data(updatedList);
       }
-      return null;
+      rethrow;
     }
   }
 
@@ -193,13 +265,21 @@ class ChatMessagesNotifier
   // MARK INCOMING MESSAGES AS READ
   // ==========================================================
   void markAsRead(String senderId) {
-    if (arg == 'new_admin' || senderId.isEmpty) return;
+    if (arg.startsWith('new_') ||
+        senderId.isEmpty ||
+        _activeUserId == null ||
+        _socket == null) {
+      return;
+    }
 
     try {
-      _socket.emit('mark_messages_read', {
+      _socket!.emit('mark_messages_read', {
         'chatSessionId': arg,
         'senderId': senderId,
       });
+
+      // Immediately clear unread badge in the Inbox list
+      ref.read(chatSessionsProvider.notifier).clearUnreadLocally(arg, senderId);
 
       if (state.hasValue) {
         final currentMessages = state.value!;
@@ -225,54 +305,24 @@ class ChatMessagesNotifier
   // SOCKET: RECEIVE MESSAGE (DEDUPLICATED & RACE-SAFE)
   // ==========================================================
   void _onReceiveMessage(dynamic payload) {
-    if (!state.hasValue) return;
+    if (!state.hasValue || _activeUserId == null || payload is! Map) return;
     try {
-      final msg = ChatMessageModel.fromJson(
-        Map<String, dynamic>.from(payload as Map),
-      );
-
-      // Ensure the message belongs to this specific chat room
-      if (msg.chatSessionId != arg && arg != 'new_admin') return;
-
-      final currentMessages = state.value!;
-
-      // 1. Ignore if already present by real UUID
-      if (currentMessages.any((m) => m.id == msg.id)) return;
-
-      // 2. Race Condition Check: Did Socket beat the HTTP response?
-      final tempMessageIndex = currentMessages.indexWhere(
-        (m) =>
-            (m.isSending == true || m.id.startsWith('temp_')) &&
-            m.senderId == msg.senderId &&
-            (m.text ?? '').trim() == (msg.text ?? '').trim() &&
-            (m.imageUrl ?? '') == (msg.imageUrl ?? ''),
-      );
-
-      if (tempMessageIndex != -1) {
-        final updatedList = List<ChatMessageModel>.from(currentMessages);
-        updatedList[tempMessageIndex] = msg;
-        state = AsyncValue.data(updatedList);
-      } else {
-        state = AsyncValue.data([msg, ...currentMessages]);
-      }
+      final msg = ChatMessageModel.fromJson(Map<String, dynamic>.from(payload));
+      if (!_belongsToThisThread(msg)) return;
+      _upsertIncomingMessage(msg);
     } catch (_) {}
   }
 
   void _onMessageConfirmed(dynamic payload) {
-    if (!state.hasValue) return;
+    if (!state.hasValue || _activeUserId == null || payload is! Map) return;
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
       final rawMsg = data['message'] ?? data;
-      final msg = ChatMessageModel.fromJson(
-        Map<String, dynamic>.from(rawMsg as Map),
-      );
+      if (rawMsg is! Map) return;
 
-      if (msg.chatSessionId == arg) {
-        final currentMessages = state.value!;
-        if (!currentMessages.any((m) => m.id == msg.id)) {
-          state = AsyncValue.data([msg, ...currentMessages]);
-        }
-      }
+      final msg = ChatMessageModel.fromJson(Map<String, dynamic>.from(rawMsg));
+      if (!_belongsToThisThread(msg)) return;
+      _upsertIncomingMessage(msg);
     } catch (_) {}
   }
 
@@ -280,19 +330,16 @@ class ChatMessagesNotifier
   // SOCKET: READ RECEIPTS
   // ==========================================================
   void _onMessagesReadByRecipient(dynamic payload) {
-    if (!state.hasValue) return;
+    if (!state.hasValue || _activeUserId == null || payload is! Map) return;
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
       final sessionId =
           data['chatSessionId']?.toString() ??
           data['chat_session_id']?.toString();
 
-      // If sessionId is provided in payload, verify it matches this room
       if (sessionId != null && sessionId != arg) return;
 
-      final currentUserId =
-          ref.read(currentUserProvider)?['id']?.toString() ?? '';
-
+      final currentUserId = _activeUserId!;
       final updatedList = state.value!.map((m) {
         if (m.senderId == currentUserId && !m.isRead) {
           return m.copyWith(isRead: true);
@@ -305,9 +352,14 @@ class ChatMessagesNotifier
   }
 
   void _onReadStatusSynced(dynamic payload) {
-    if (!state.hasValue) return;
+    if (!state.hasValue || _activeUserId == null || payload is! Map) return;
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
+      final sessionId =
+          data['chatSessionId']?.toString() ??
+          data['chat_session_id']?.toString();
+      if (sessionId != null && sessionId != arg) return;
+
       final partnerId = data['partnerId']?.toString();
 
       final updatedList = state.value!.map((m) {

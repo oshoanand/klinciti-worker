@@ -17,18 +17,22 @@ class OnboardingResolverScreen extends ConsumerStatefulWidget {
 
 class _OnboardingResolverScreenState
     extends ConsumerState<OnboardingResolverScreen> {
+  bool _isLoading = false;
   bool _hasError = false;
   String? _errorText;
 
   @override
   void initState() {
     super.initState();
-    _resolveStatus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _resolveStatus();
+    });
   }
 
   Future<void> _resolveStatus() async {
-    if (!mounted) return;
+    if (!mounted || _isLoading) return;
     setState(() {
+      _isLoading = true;
       _hasError = false;
       _errorText = null;
     });
@@ -40,45 +44,56 @@ class _OnboardingResolverScreenState
       final modStatus =
           (status['moderationStatus'] ?? status['moderation_status'])
               ?.toString()
+              .trim()
               .toUpperCase();
       final rejectionReason =
           (status['rejectionReason'] ?? status['rejection_reason'])?.toString();
+      final rawCompleted =
+          status['onboardingCompleted'] ?? status['onboarding_completed'];
+      final bool onboardingCompleted = rawCompleted is bool
+          ? rawCompleted
+          : (modStatus == 'APPROVED' ||
+                modStatus == 'PENDING' ||
+                modStatus == 'REJECTED');
       final int currentStep =
           int.tryParse(
             (status['currentStep'] ?? status['onboardingStep'] ?? 2).toString(),
           ) ??
           2;
 
-      // Sync local user state so GoRouter redirect guard doesn't loop
-      final currentUser = ref.read(currentUserProvider);
-      if (currentUser != null) {
-        ref.read(currentUserProvider.notifier).state = {
-          ...currentUser,
-          if (modStatus != null) 'moderationStatus': modStatus,
-          'onboardingStep': currentStep,
-          if (rejectionReason != null) 'rejectionReason': rejectionReason,
-        };
-      }
+      await ref.read(authControllerProvider).updateCurrentUser({
+        if (modStatus != null && modStatus.isNotEmpty) ...{
+          'moderationStatus': modStatus,
+          'moderation_status': modStatus,
+        },
+        'onboardingCompleted': onboardingCompleted,
+        'onboarding_completed': onboardingCompleted,
+        'requiresOnboarding': !onboardingCompleted && modStatus != 'APPROVED',
+        'onboardingStep': currentStep,
+        if (modStatus == 'APPROVED') ...{
+          'auth_status': 'ACTIVE',
+          'authStatus': 'ACTIVE',
+        },
+        'rejectionReason': rejectionReason,
+      });
 
-      // ✅ 1. APPROVED -> Send directly to Worker Home Dashboard
+      if (!mounted) return;
+
       if (modStatus == 'APPROVED') {
         context.go(AppRoutes.home);
         return;
       }
 
-      // ✅ 2. REJECTED -> Send to Rejection Screen with reason
       if (modStatus == 'REJECTED') {
         context.go(AppRoutes.workerRejected, extra: rejectionReason);
         return;
       }
 
-      // ✅ 3. PENDING -> Send to Pending Review Screen
       if (modStatus == 'PENDING') {
         context.go(AppRoutes.workerPendingReview);
         return;
       }
 
-      // ✅ 4. INCOMPLETE ONBOARDING -> Route to exact step
       if (currentStep <= 2) {
         context.go(AppRoutes.workerStep2);
       } else if (currentStep == 3) {
@@ -88,13 +103,17 @@ class _OnboardingResolverScreenState
       } else {
         context.go(AppRoutes.workerPendingReview);
       }
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _hasError = true;
         _errorText =
             'Не удалось загрузить статус анкеты. Проверьте соединение.';
       });
+    } finally {
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 
@@ -126,7 +145,7 @@ class _OnboardingResolverScreenState
                       ),
                       const SizedBox(height: 20),
                       ElevatedButton.icon(
-                        onPressed: _resolveStatus,
+                        onPressed: _isLoading ? null : _resolveStatus,
                         icon: const Icon(LucideIcons.refresh_cw, size: 16),
                         label: const Text('Повторить'),
                       ),

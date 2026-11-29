@@ -17,25 +17,59 @@ class NotifStyle {
   const NotifStyle(this.icon, this.bgColor, this.iconColor);
 }
 
-NotifStyle _getStyle(String type) {
-  final upper = type.toUpperCase();
-  if (upper.contains('JOB') || upper.contains('ORDER')) {
+bool _isWalletNotification(String type, String subType, String url) {
+  return subType.startsWith('COMMISSION_') ||
+      subType.startsWith('CASH_MANUAL_') ||
+      subType.contains('WALLET') ||
+      subType.contains('DEBT') ||
+      type.contains('WALLET') ||
+      url == '/wallet' ||
+      url.startsWith('/wallet/');
+}
+
+NotifStyle _getStyle(String type, String subType, String url) {
+  final upperType = type.toUpperCase();
+  final upperSub = subType.toUpperCase();
+
+  if (_isWalletNotification(upperType, upperSub, url)) {
+    final isDanger =
+        upperSub.contains('BLOCKED') ||
+        upperSub.contains('BAN') ||
+        upperSub.contains('WARNING');
+    return NotifStyle(
+      LucideIcons.wallet,
+      isDanger ? Colors.red.shade50 : Colors.orange.shade50,
+      isDanger ? Colors.red.shade600 : Colors.orange.shade700,
+    );
+  }
+  if (upperType == 'PAYOUT' ||
+      upperType == 'PAYOUT_CONTROL' ||
+      upperType == 'PAYMENT' ||
+      upperType == 'CARD_LINKED') {
+    return NotifStyle(
+      LucideIcons.banknote,
+      Colors.amber.shade50,
+      Colors.amber.shade700,
+    );
+  }
+  if (upperType.contains('JOB') || upperType.contains('ORDER')) {
     return NotifStyle(
       LucideIcons.package,
       Colors.blue.shade50,
       Colors.blue.shade600,
     );
   }
-  if (upper.contains('CHAT') || upper.contains('MESSAGE')) {
+  if (upperType.contains('CHAT') || upperType.contains('MESSAGE')) {
     return NotifStyle(
       LucideIcons.message_square,
       Colors.green.shade50,
       Colors.green.shade600,
     );
   }
-  if (upper.contains('ALERT') ||
-      upper.contains('REJECT') ||
-      upper.contains('DISPUTE')) {
+  if (upperType.contains('ALERT') ||
+      upperType.contains('REJECT') ||
+      upperType.contains('DISPUTE') ||
+      upperSub.contains('DISPUTE')) {
     return NotifStyle(
       LucideIcons.triangle_alert,
       Colors.red.shade50,
@@ -52,7 +86,6 @@ NotifStyle _getStyle(String type) {
 class NotificationsScreen extends ConsumerWidget {
   const NotificationsScreen({super.key});
 
-  /// Safely resolves notification payloads and legacy backend URLs to valid GoRouter paths
   void _handleNotificationTap(
     BuildContext context,
     NotificationNotifier notifier,
@@ -65,7 +98,8 @@ class NotificationsScreen extends ConsumerWidget {
     final data = notif.data ?? const <String, dynamic>{};
     final String notifType = (data['type']?.toString() ?? notif.type)
         .toUpperCase();
-    final String? rawUrl = data['url']?.toString();
+    final String subType = (data['subType']?.toString() ?? '').toUpperCase();
+    final String rawUrl = (notif.link ?? data['url']?.toString() ?? '').trim();
     final String? sessionId =
         data['sessionId']?.toString() ?? data['chatSessionId']?.toString();
     final String? partnerId =
@@ -73,13 +107,31 @@ class NotificationsScreen extends ConsumerWidget {
     final String? jobId =
         data['jobId']?.toString() ?? data['orderId']?.toString();
 
-    // 1. Direct Job Detail routing if jobId is present
+    // 1. Wallet / Commission / Manual Cash Ban alerts
+    if (_isWalletNotification(notifType, subType, rawUrl)) {
+      context.push(AppRoutes.workerWallet);
+      return;
+    }
+
+    // 2. Payouts & Linked Cards
+    if (notifType == 'CARD_LINKED') {
+      context.push(AppRoutes.paymentMethods);
+      return;
+    }
+    if (notifType == 'PAYOUT' ||
+        notifType == 'PAYOUT_CONTROL' ||
+        notifType == 'PAYMENT') {
+      context.push(AppRoutes.workerTransactions);
+      return;
+    }
+
+    // 3. Direct Job Detail routing
     if (jobId != null && jobId.isNotEmpty) {
       context.push('${AppRoutes.jobDetail}/$jobId');
       return;
     }
 
-    // 2. Direct Chat Room routing if sessionId is present
+    // 4. Direct Chat Room routing
     if (sessionId != null && sessionId.isNotEmpty) {
       final uri = Uri(
         path: '${AppRoutes.chatDetail}/$sessionId',
@@ -91,13 +143,14 @@ class NotificationsScreen extends ConsumerWidget {
       return;
     }
 
-    // 3. Parse backend `url` field (e.g., `/chat/:sessionId/:partnerId` or `/jobs/detail/:id`)
-    if (rawUrl != null && rawUrl.trim().isNotEmpty) {
-      final cleanUrl = rawUrl.trim();
-
-      // Convert backend `/chat/:sessionId/:partnerId` -> `/chats/room/:sessionId?partnerId=...`
-      if (cleanUrl.startsWith('/chat/')) {
-        final parts = cleanUrl.split('/').where((s) => s.isNotEmpty).toList();
+    // 5. Parse backend `url` safely
+    if (rawUrl.isNotEmpty && rawUrl != '/' && !rawUrl.startsWith('//')) {
+      if (rawUrl == '/support') {
+        context.push(AppRoutes.support);
+        return;
+      }
+      if (rawUrl.startsWith('/chat/')) {
+        final parts = rawUrl.split('/').where((s) => s.isNotEmpty).toList();
         if (parts.length >= 2) {
           final parsedSessionId = parts[1];
           final parsedPartnerId = parts.length >= 3 ? parts[2] : '';
@@ -111,20 +164,52 @@ class NotificationsScreen extends ConsumerWidget {
           return;
         }
       }
+      if (rawUrl.startsWith('/chat-detail/')) {
+        final parsedSessionId = rawUrl.replaceFirst('/chat-detail/', '');
+        if (parsedSessionId.isNotEmpty) {
+          context.push('${AppRoutes.chatDetail}/$parsedSessionId');
+          return;
+        }
+      }
+      if (rawUrl.startsWith('/jobs/list')) {
+        context.push(rawUrl);
+        return;
+      }
+      if (rawUrl.startsWith('/jobs/detail/')) {
+        final parsedJobId = rawUrl
+            .replaceFirst('/jobs/detail/', '')
+            .split('/')
+            .first;
+        if (parsedJobId.isNotEmpty) {
+          context.push('${AppRoutes.jobDetail}/$parsedJobId');
+          return;
+        }
+      }
+      if (rawUrl.startsWith('/jobs/')) {
+        final parsedJobId = rawUrl.replaceFirst('/jobs/', '').split('/').first;
+        if (parsedJobId.isNotEmpty &&
+            parsedJobId != 'detail' &&
+            parsedJobId != 'list') {
+          context.push('${AppRoutes.jobDetail}/$parsedJobId');
+          return;
+        }
+      }
 
-      // Convert `/chat-detail/:sessionId` -> `/chats/room/:sessionId`
-      if (cleanUrl.startsWith('/chat-detail/')) {
-        final parsedSessionId = cleanUrl.replaceFirst('/chat-detail/', '');
-        context.push('${AppRoutes.chatDetail}/$parsedSessionId');
+      // Shell tabs must use `go`, not `push`
+      if (rawUrl == AppRoutes.home ||
+          rawUrl == AppRoutes.jobDashboard ||
+          rawUrl == AppRoutes.chatList) {
+        context.go(rawUrl);
         return;
       }
 
-      // Otherwise push the URL if it matches a valid route pattern
-      context.push(cleanUrl);
-      return;
+      if (rawUrl.startsWith('/') && rawUrl != AppRoutes.notifications) {
+        context.push(rawUrl);
+        return;
+      }
     }
 
-    // 4. Fallback by notification type
+    // 6. Fallback by notification type
     if (notifType.contains('JOB') || notifType.contains('ORDER')) {
       context.go(AppRoutes.jobDashboard);
     } else if (notifType.contains('CHAT')) {
@@ -137,6 +222,7 @@ class NotificationsScreen extends ConsumerWidget {
     final notificationsAsync = ref.watch(notificationsProvider);
     final unreadCount = ref.watch(unreadCountProvider);
     final notifier = ref.read(notificationsProvider.notifier);
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
@@ -241,136 +327,109 @@ class NotificationsScreen extends ConsumerWidget {
             onRefresh: () => notifier.fetchInitial(),
             child: ListView.separated(
               physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.all(16),
+              padding: EdgeInsets.fromLTRB(16, 16, 16, bottomInset + 24),
               itemCount: notifications.length,
               separatorBuilder: (context, index) => const SizedBox(height: 10),
               itemBuilder: (context, index) {
                 final notif = notifications[index];
                 final String notifType =
                     notif.data?['type']?.toString() ?? notif.type;
-                final style = _getStyle(notifType);
+                final String subType = notif.data?['subType']?.toString() ?? '';
+                final String url =
+                    (notif.link ?? notif.data?['url']?.toString() ?? '').trim();
+                final style = _getStyle(notifType, subType, url);
 
                 return Material(
-                  color: Colors.transparent,
+                  color: !notif.isRead
+                      ? const Color(0xFF0F172A).withValues(alpha: 0.04)
+                      : Colors.white,
+                  borderRadius: BorderRadius.circular(16),
                   child: InkWell(
                     borderRadius: BorderRadius.circular(16),
                     onTap: () =>
                         _handleNotificationTap(context, notifier, notif),
-                    child: Ink(
+                    child: Container(
+                      padding: const EdgeInsets.all(16),
                       decoration: BoxDecoration(
-                        color: !notif.isRead
-                            ? const Color(0xFF0F172A).withValues(alpha: 0.04)
-                            : Colors.white,
                         borderRadius: BorderRadius.circular(16),
                         border: Border.all(
                           color: !notif.isRead
-                              ? const Color(0xFFCBD5E1)
+                              ? const Color(0xFF0F172A).withValues(alpha: 0.22)
                               : const Color(0xFFE2E8F0),
                         ),
                       ),
-                      child: IntrinsicHeight(
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            // Left Unread Indicator Bar
-                            Container(
-                              width: 4,
-                              decoration: BoxDecoration(
-                                color: !notif.isRead
-                                    ? const Color(0xFF0F172A)
-                                    : Colors.transparent,
-                                borderRadius: const BorderRadius.only(
-                                  topLeft: Radius.circular(16),
-                                  bottomLeft: Radius.circular(16),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: style.bgColor,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              style.icon,
+                              color: style.iconColor,
+                              size: 22,
+                            ),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  notif.title,
+                                  style: TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: !notif.isRead
+                                        ? FontWeight.bold
+                                        : FontWeight.w600,
+                                    color: !notif.isRead
+                                        ? const Color(0xFF0F172A)
+                                        : Colors.grey.shade700,
+                                  ),
                                 ),
+                                if (notif.message.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    notif.message,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      color: !notif.isRead
+                                          ? Colors.black87
+                                          : Colors.grey.shade500,
+                                      height: 1.4,
+                                    ),
+                                  ),
+                                ],
+                                const SizedBox(height: 8),
+                                Text(
+                                  DateFormatter.formatTimeAgo(
+                                    (DateTime.tryParse(notif.createdAt) ??
+                                            DateTime.now())
+                                        .toLocal(),
+                                  ),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.grey.shade400,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (!notif.isRead)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 6, left: 8),
+                              child: Icon(
+                                Icons.circle,
+                                size: 10,
+                                color: Color(0xFF3B82F6),
                               ),
                             ),
-                            Expanded(
-                              child: Padding(
-                                padding: const EdgeInsets.all(16),
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Container(
-                                      width: 48,
-                                      height: 48,
-                                      decoration: BoxDecoration(
-                                        color: style.bgColor,
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: Icon(
-                                        style.icon,
-                                        color: style.iconColor,
-                                        size: 22,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 16),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            notif.title,
-                                            style: TextStyle(
-                                              fontSize: 16,
-                                              fontWeight: !notif.isRead
-                                                  ? FontWeight.bold
-                                                  : FontWeight.w600,
-                                              color: !notif.isRead
-                                                  ? const Color(0xFF0F172A)
-                                                  : Colors.grey.shade700,
-                                            ),
-                                          ),
-                                          if (notif.message.isNotEmpty) ...[
-                                            const SizedBox(height: 4),
-                                            Text(
-                                              notif.message,
-                                              style: TextStyle(
-                                                fontSize: 14,
-                                                color: !notif.isRead
-                                                    ? Colors.black87
-                                                    : Colors.grey.shade500,
-                                                height: 1.4,
-                                              ),
-                                            ),
-                                          ],
-                                          const SizedBox(height: 8),
-                                          Text(
-                                            DateFormatter.formatTimeAgo(
-                                              (DateTime.tryParse(
-                                                        notif.createdAt,
-                                                      ) ??
-                                                      DateTime.now())
-                                                  .toLocal(),
-                                            ),
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.bold,
-                                              color: Colors.grey.shade400,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    if (!notif.isRead)
-                                      const Padding(
-                                        padding: EdgeInsets.only(
-                                          top: 6,
-                                          left: 8,
-                                        ),
-                                        child: Icon(
-                                          Icons.circle,
-                                          size: 10,
-                                          color: Color(0xFF3B82F6),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
+                        ],
                       ),
                     ),
                   ),

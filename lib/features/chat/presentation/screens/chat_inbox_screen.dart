@@ -17,12 +17,14 @@ class ChatInboxScreen extends ConsumerWidget {
     final name = session.partnerName?.toLowerCase() ?? '';
     return name.contains('admin') ||
         name.contains('support') ||
-        name.contains('поддержка');
+        name.contains('админ') ||
+        name.contains('поддержк');
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final sessionsState = ref.watch(chatSessionsProvider);
+    final totalUnread = ref.watch(totalUnreadChatCountProvider);
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: const SystemUiOverlayStyle(
@@ -43,15 +45,52 @@ class ChatInboxScreen extends ConsumerWidget {
               color: Color(0xFF0F172A),
             ),
           ),
-          title: const Text(
-            'Список чатов',
-            style: TextStyle(
-              fontWeight: FontWeight.w800,
-              color: Color(0xFF0F172A),
-              letterSpacing: -0.5,
-              fontSize: 22,
-            ),
+          title: Row(
+            children: [
+              const Text(
+                'Список чатов',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF0F172A),
+                  letterSpacing: -0.5,
+                  fontSize: 22,
+                ),
+              ),
+              if (totalUnread > 0) ...[
+                const SizedBox(width: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF3B82F6),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    totalUnread > 99 ? '99+' : totalUnread.toString(),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
+          actions: [
+            IconButton(
+              icon: const Icon(
+                LucideIcons.refresh_cw,
+                size: 18,
+                color: Color(0xFF0F172A),
+              ),
+              tooltip: 'Обновить',
+              onPressed: () =>
+                  ref.read(chatSessionsProvider.notifier).refresh(),
+            ),
+          ],
           centerTitle: false,
         ),
         body: RefreshIndicator(
@@ -113,40 +152,21 @@ class ChatInboxScreen extends ConsumerWidget {
               ),
             ),
             data: (sessions) {
-              // 1. Determine if we need to show the injected support card
               final hasActiveAdminSession = sessions.any(_isAdminSession);
               final showPinnedSupport = !hasActiveAdminSession;
 
-              // 2. Handle completely empty state
               if (sessions.isEmpty && !showPinnedSupport) {
                 return _buildEmptyState();
               }
 
-              // 3. SORTING LOGIC: Pin Support/Admins to the top, then sort by latest message
-              final sortedSessions = List.of(sessions)
-                ..sort((a, b) {
-                  final aIsAdmin = _isAdminSession(a);
-                  final bIsAdmin = _isAdminSession(b);
-
-                  if (aIsAdmin && !bIsAdmin) return -1;
-                  if (!aIsAdmin && bIsAdmin) return 1;
-
-                  final aDate =
-                      DateTime.tryParse(a.updatedAt) ?? DateTime.now();
-                  final bDate =
-                      DateTime.tryParse(b.updatedAt) ?? DateTime.now();
-                  return bDate.compareTo(aDate);
-                });
-
               final itemCount = showPinnedSupport
-                  ? sortedSessions.length + 1
-                  : sortedSessions.length;
+                  ? sessions.length + 1
+                  : sessions.length;
 
               return ListView.separated(
                 physics: const AlwaysScrollableScrollPhysics(
                   parent: BouncingScrollPhysics(),
                 ),
-                // Extra bottom padding so floating bottom nav bar doesn't cover items
                 padding: const EdgeInsets.only(top: 8, bottom: 110),
                 itemCount: itemCount,
                 separatorBuilder: (context, index) => Padding(
@@ -154,14 +174,12 @@ class ChatInboxScreen extends ConsumerWidget {
                   child: Divider(height: 1, color: Colors.grey.shade200),
                 ),
                 itemBuilder: (context, index) {
-                  // 4. Inject Pinned Support Card at index 0 if required
                   if (showPinnedSupport && index == 0) {
                     return _buildPinnedSupportCard(context);
                   }
 
-                  // ✅ FIXED: Restored subtraction operator `- 1`
                   final sessionIndex = showPinnedSupport ? index - 1 : index;
-                  final session = sortedSessions[sessionIndex];
+                  final session = sessions[sessionIndex];
 
                   final date =
                       (DateTime.tryParse(session.updatedAt) ?? DateTime.now())
@@ -172,13 +190,18 @@ class ChatInboxScreen extends ConsumerWidget {
                       session.partnerAvatar != null &&
                       session.partnerAvatar!.trim().isNotEmpty;
 
+                  final presenceText = _formatPresence(
+                    isOnline: session.isOnline,
+                    lastSeenRaw: session.lastSeen,
+                    isAdmin: isAdmin,
+                  );
+
                   return Material(
                     color: isAdmin
                         ? Colors.blue.shade50.withValues(alpha: 0.3)
                         : Colors.transparent,
                     child: InkWell(
                       onTap: () {
-                        // ✅ FIXED: Route matches app_router.dart ('/chats/room/:sessionId')
                         final targetUri = Uri(
                           path: '${AppRoutes.chatDetail}/${session.id}',
                           queryParameters: {
@@ -211,7 +234,13 @@ class ChatInboxScreen extends ConsumerWidget {
                                       : const Color(0xFF0F172A)
                                             .withValues(alpha: 0.05),
                                   backgroundImage: hasAvatar
-                                      ? NetworkImage(session.partnerAvatar!)
+                                      ? ResizeImage(
+                                          NetworkImage(session.partnerAvatar!),
+                                          width: 120,
+                                        )
+                                      : null,
+                                  onBackgroundImageError: hasAvatar
+                                      ? (_, __) {}
                                       : null,
                                   child: !hasAvatar
                                       ? Icon(
@@ -232,7 +261,7 @@ class ChatInboxScreen extends ConsumerWidget {
                                     width: 14,
                                     height: 14,
                                     decoration: BoxDecoration(
-                                      color: (session.isOnline || isAdmin)
+                                      color: session.isOnline
                                           ? Colors.green
                                           : Colors.grey.shade400,
                                       shape: BoxShape.circle,
@@ -293,19 +322,35 @@ class ChatInboxScreen extends ConsumerWidget {
                                         ),
                                       ),
                                       const SizedBox(width: 8),
-                                      Text(
-                                        _formatLastMessageDate(date),
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: isUnread
-                                              ? const Color(0xFF3B82F6)
-                                              : Colors.grey.shade500,
-                                          fontWeight: isUnread
-                                              ? FontWeight.bold
-                                              : FontWeight.w500,
+                                      if (!session.id.startsWith('new_'))
+                                        Text(
+                                          _formatLastMessageDate(date),
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: isUnread
+                                                ? const Color(0xFF3B82F6)
+                                                : Colors.grey.shade500,
+                                            fontWeight: isUnread
+                                                ? FontWeight.bold
+                                                : FontWeight.w500,
+                                          ),
                                         ),
-                                      ),
                                     ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    presenceText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: session.isOnline
+                                          ? FontWeight.w600
+                                          : FontWeight.normal,
+                                      color: session.isOnline
+                                          ? Colors.green.shade700
+                                          : Colors.grey.shade500,
+                                    ),
                                   ),
                                   const SizedBox(height: 4),
                                   Row(
@@ -352,9 +397,11 @@ class ChatInboxScreen extends ConsumerWidget {
                                             horizontal: 8,
                                             vertical: 4,
                                           ),
-                                          decoration: const BoxDecoration(
-                                            color: Color(0xFF3B82F6),
-                                            shape: BoxShape.circle,
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF3B82F6),
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
                                           ),
                                           child: Text(
                                             session.unreadCount > 99
@@ -363,7 +410,7 @@ class ChatInboxScreen extends ConsumerWidget {
                                                       .toString(),
                                             style: const TextStyle(
                                               color: Colors.white,
-                                              fontSize: 12,
+                                              fontSize: 11.5,
                                               fontWeight: FontWeight.bold,
                                               height: 1,
                                             ),
@@ -388,17 +435,38 @@ class ChatInboxScreen extends ConsumerWidget {
     );
   }
 
-  // ====================================================================
-  // PINNED SUPPORT CARD (Routes to AppRoutes.support)
-  // ====================================================================
+  String _formatPresence({
+    required bool isOnline,
+    required String? lastSeenRaw,
+    required bool isAdmin,
+  }) {
+    if (isOnline) return 'В сети';
+    if (lastSeenRaw != null && lastSeenRaw.isNotEmpty) {
+      final parsed = DateTime.tryParse(lastSeenRaw)?.toLocal();
+      if (parsed != null) {
+        final now = DateTime.now();
+        final today = DateTime(now.year, now.month, now.day);
+        final yesterday = today.subtract(const Duration(days: 1));
+        final seenDay = DateTime(parsed.year, parsed.month, parsed.day);
+        final timeStr = DateFormat('HH:mm').format(parsed);
+
+        if (seenDay == today) {
+          return 'Был(а) в сети сегодня в $timeStr';
+        } else if (seenDay == yesterday) {
+          return 'Был(а) в сети вчера в $timeStr';
+        } else {
+          return 'Был(а) в сети ${DateFormat('dd.MM.yy').format(parsed)} в $timeStr';
+        }
+      }
+    }
+    return isAdmin ? 'Служба поддержки Klinciti' : 'Не в сети';
+  }
+
   Widget _buildPinnedSupportCard(BuildContext context) {
     return Material(
       color: Colors.blue.shade50.withValues(alpha: 0.3),
       child: InkWell(
-        onTap: () {
-          // ✅ FIXED: Uses registered support route ('/support')
-          context.push(AppRoutes.support);
-        },
+        onTap: () => context.push(AppRoutes.support),
         highlightColor: Colors.grey.shade100,
         splashColor: Colors.grey.shade50,
         child: Padding(

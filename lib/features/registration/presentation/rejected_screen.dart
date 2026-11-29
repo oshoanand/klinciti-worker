@@ -25,7 +25,6 @@ class _RejectedScreenState extends ConsumerState<RejectedScreen> {
     super.initState();
     _rejectionReason = widget.initialReason;
     if (_rejectionReason == null || _rejectionReason!.trim().isEmpty) {
-      // Also check if reason is already cached in currentUserProvider
       final cachedUser = ref.read(currentUserProvider);
       final cachedReason =
           (cachedUser?['rejectionReason'] ?? cachedUser?['rejection_reason'])
@@ -33,13 +32,15 @@ class _RejectedScreenState extends ConsumerState<RejectedScreen> {
       if (cachedReason != null && cachedReason.trim().isNotEmpty) {
         _rejectionReason = cachedReason;
       } else {
-        _fetchLatestReason();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _fetchLatestReason();
+        });
       }
     }
   }
 
   Future<void> _fetchLatestReason() async {
-    if (_isLoading) return;
+    if (_isLoading || !mounted) return;
     setState(() => _isLoading = true);
 
     try {
@@ -49,20 +50,27 @@ class _RejectedScreenState extends ConsumerState<RejectedScreen> {
       final modStatus =
           (status['moderationStatus'] ?? status['moderation_status'])
               ?.toString()
+              .trim()
               .toUpperCase();
       final fetchedReason =
           (status['rejectionReason'] ?? status['rejection_reason'])?.toString();
 
-      // ✅ Sync local user state so app_router.dart redirect guard stays in sync
-      final currentUser = ref.read(currentUserProvider);
-      if (currentUser != null && modStatus != null) {
-        ref.read(currentUserProvider.notifier).state = {
-          ...currentUser,
+      if (modStatus != null && modStatus.isNotEmpty) {
+        await ref.read(authControllerProvider).updateCurrentUser({
           'moderationStatus': modStatus,
-          if (modStatus == 'APPROVED') 'auth_status': 'ACTIVE',
-          if (fetchedReason != null) 'rejectionReason': fetchedReason,
-        };
+          'moderation_status': modStatus,
+          if (modStatus == 'APPROVED') ...{
+            'auth_status': 'ACTIVE',
+            'authStatus': 'ACTIVE',
+            'onboardingCompleted': true,
+            'onboarding_completed': true,
+            'requiresOnboarding': false,
+          },
+          'rejectionReason': fetchedReason,
+        });
       }
+
+      if (!mounted) return;
 
       if (modStatus == 'APPROVED') {
         context.go(AppRoutes.home);
@@ -84,17 +92,18 @@ class _RejectedScreenState extends ConsumerState<RejectedScreen> {
     }
   }
 
-  void _startCorrection(String targetRoute, {required int step}) {
-    // ✅ Update local user state to INCOMPLETE + target step so router allows navigation
-    final currentUser = ref.read(currentUserProvider);
-    if (currentUser != null) {
-      ref.read(currentUserProvider.notifier).state = {
-        ...currentUser,
-        'moderationStatus': 'INCOMPLETE',
-        'onboardingStep': step,
-      };
+  Future<void> _startCorrection(String targetRoute, {required int step}) async {
+    await ref.read(authControllerProvider).updateCurrentUser({
+      'moderationStatus': 'INCOMPLETE',
+      'moderation_status': 'INCOMPLETE',
+      'onboardingCompleted': false,
+      'onboarding_completed': false,
+      'requiresOnboarding': true,
+      'onboardingStep': step,
+    });
+    if (mounted) {
+      context.go(targetRoute);
     }
-    context.go(targetRoute);
   }
 
   @override
@@ -112,6 +121,8 @@ class _RejectedScreenState extends ConsumerState<RejectedScreen> {
         elevation: 0,
         title: const Text(
           'Статус анкеты',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontWeight: FontWeight.bold,
             fontSize: 18,
@@ -139,75 +150,76 @@ class _RejectedScreenState extends ConsumerState<RejectedScreen> {
               )
             : LayoutBuilder(
                 builder: (context, constraints) {
+                  final minHeight = (constraints.maxHeight - 48).clamp(
+                    0.0,
+                    double.infinity,
+                  );
                   return SingleChildScrollView(
                     physics: const AlwaysScrollableScrollPhysics(),
                     padding: const EdgeInsets.all(24.0),
                     child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        minHeight: constraints.maxHeight - 48,
-                      ),
-                      child: IntrinsicHeight(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            const Spacer(),
-                            Center(
-                              child: Container(
-                                width: 88,
-                                height: 88,
-                                decoration: BoxDecoration(
-                                  color: Colors.red.shade50,
-                                  shape: BoxShape.circle,
-                                ),
-                                child: Icon(
-                                  LucideIcons.circle_alert,
-                                  size: 48,
-                                  color: Colors.red.shade600,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 24),
-                            const Text(
-                              'Анкета отклонена',
-                              style: TextStyle(
-                                fontSize: 24,
-                                fontWeight: FontWeight.w900,
-                                color: Color(0xFF0F172A),
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              'Исправьте указанные замечания и отправьте заявку на повторную проверку.',
-                              style: TextStyle(
-                                fontSize: 15,
-                                color: Colors.grey.shade600,
-                                height: 1.4,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: 24),
-
-                            // Moderator Rejection Reason Box
-                            Container(
-                              padding: const EdgeInsets.all(16),
+                      constraints: BoxConstraints(minHeight: minHeight),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Center(
+                            child: Container(
+                              width: 88,
+                              height: 88,
                               decoration: BoxDecoration(
                                 color: Colors.red.shade50,
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(color: Colors.red.shade200),
+                                shape: BoxShape.circle,
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Icon(
-                                        LucideIcons.message_square_warning,
-                                        size: 18,
-                                        color: Colors.red.shade800,
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Text(
+                              child: Icon(
+                                LucideIcons.circle_alert,
+                                size: 48,
+                                color: Colors.red.shade600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 24),
+                          const Text(
+                            'Анкета отклонена',
+                            style: TextStyle(
+                              fontSize: 24,
+                              fontWeight: FontWeight.w900,
+                              color: Color(0xFF0F172A),
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Исправьте указанные замечания и отправьте заявку на повторную проверку.',
+                            style: TextStyle(
+                              fontSize: 15,
+                              color: Colors.grey.shade600,
+                              height: 1.4,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 24),
+
+                          Container(
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade50,
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(color: Colors.red.shade200),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(
+                                      LucideIcons.message_square_warning,
+                                      size: 18,
+                                      color: Colors.red.shade800,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
                                         'Комментарий модератора:',
                                         style: TextStyle(
                                           fontWeight: FontWeight.bold,
@@ -215,90 +227,88 @@ class _RejectedScreenState extends ConsumerState<RejectedScreen> {
                                           fontSize: 14,
                                         ),
                                       ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    reasonText,
-                                    style: TextStyle(
-                                      fontSize: 14.5,
-                                      color: Colors.red.shade900,
-                                      height: 1.45,
                                     ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const Spacer(),
-                            const SizedBox(height: 24),
-
-                            // Primary Action: Fix KYC Documents directly (Step 3)
-                            SizedBox(
-                              height: 54,
-                              child: ElevatedButton.icon(
-                                onPressed: () => _startCorrection(
-                                  AppRoutes.workerStep3,
-                                  step: 3,
+                                  ],
                                 ),
-                                icon: const Icon(LucideIcons.camera, size: 18),
-                                label: const Text(
-                                  'Переснять документы (Шаг 3)',
+                                const SizedBox(height: 8),
+                                Text(
+                                  reasonText,
                                   style: TextStyle(
-                                    fontSize: 16,
+                                    fontSize: 14.5,
+                                    color: Colors.red.shade900,
+                                    height: 1.45,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 28),
+
+                          SizedBox(
+                            height: 54,
+                            child: ElevatedButton.icon(
+                              onPressed: () => _startCorrection(
+                                AppRoutes.workerStep3,
+                                step: 3,
+                              ),
+                              icon: const Icon(LucideIcons.camera, size: 18),
+                              label: const Flexible(
+                                child: Text(
+                                  'Переснять документы (Шаг 3)',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 15.5,
                                     fontWeight: FontWeight.bold,
                                   ),
                                 ),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: const Color(0xFF0F172A),
-                                  foregroundColor: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
+                              ),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFF0F172A),
+                                foregroundColor: Colors.white,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16),
                                 ),
                               ),
                             ),
-                            const SizedBox(height: 12),
+                          ),
+                          const SizedBox(height: 12),
 
-                            // Secondary Action: Edit full profile starting from Step 2
-                            SizedBox(
-                              height: 52,
-                              child: OutlinedButton.icon(
-                                onPressed: () => _startCorrection(
-                                  AppRoutes.workerStep2,
-                                  step: 2,
-                                ),
-                                icon: const Icon(
-                                  LucideIcons.file_pen,
-                                  size: 18,
-                                ),
-                                label: const Text(
-                                  'Редактировать анкету с начала (Шаг 2)',
+                          SizedBox(
+                            height: 52,
+                            child: OutlinedButton.icon(
+                              onPressed: () => _startCorrection(
+                                AppRoutes.workerStep2,
+                                step: 2,
+                              ),
+                              icon: const Icon(LucideIcons.file_pen, size: 18),
+                              label: const Flexible(
+                                child: Text(
+                                  'Редактировать анкету (Шаг 2)',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(fontWeight: FontWeight.w600),
                                 ),
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: const Color(0xFF0F172A),
-                                  side: const BorderSide(
-                                    color: Color(0xFFCBD5E1),
-                                  ),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: const Color(0xFF0F172A),
+                                side: const BorderSide(
+                                  color: Color(0xFFCBD5E1),
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16),
                                 ),
                               ),
                             ),
-                            const SizedBox(height: 8),
+                          ),
+                          const SizedBox(height: 8),
 
-                            // Support Chat Shortcut
-                            TextButton.icon(
-                              onPressed: () => context.push(AppRoutes.support),
-                              icon: const Icon(
-                                LucideIcons.headphones,
-                                size: 16,
-                              ),
-                              label: const Text('Связаться с поддержкой'),
-                            ),
-                          ],
-                        ),
+                          TextButton.icon(
+                            onPressed: () => context.push(AppRoutes.support),
+                            icon: const Icon(LucideIcons.headphones, size: 16),
+                            label: const Text('Связаться с поддержкой'),
+                          ),
+                        ],
                       ),
                     ),
                   );

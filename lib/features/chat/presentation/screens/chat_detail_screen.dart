@@ -14,6 +14,7 @@ import '../../data/chat_repository.dart';
 import '../../data/models/chat_session_model.dart';
 import '../../providers/active_chat_provider.dart';
 import '../../providers/chat_messages_provider.dart';
+import '../../providers/chat_sessions_provider.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_input.dart';
 
@@ -35,7 +36,6 @@ class ChatDetailScreen extends ConsumerStatefulWidget {
     this.jobTitle,
   });
 
-  /// Convenience factory when constructing from a [ChatSessionModel] in GoRouter
   factory ChatDetailScreen.fromSession({
     Key? key,
     required ChatSessionModel session,
@@ -62,19 +62,18 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
   final ScrollController _scrollController = ScrollController();
   final ImagePicker _picker = ImagePicker();
 
-  // Cached references for safe cleanup in dispose() without calling ref.read()
-  SocketService? _socket;
-  StateController<String?>? _activeSessionNotifier;
+  // Cached in initState() so dispose() never touches ref
+  late final SocketService _socket;
+  late final StateController<String?> _activeSessionNotifier;
 
-  // Typing debounce timer
   Timer? _typingDebounce;
   bool _isCurrentlyTyping = false;
+  bool _isUpgradingSession = false;
+  String? _lastMarkedReadMessageId;
 
-  // Track the active session ID (allows upgrading from 'new_admin' to a real UUID)
   late String _currentSessionId;
   bool _isUploading = false;
 
-  // Real-time State Variables
   bool _partnerIsTyping = false;
   bool _partnerIsOnline = false;
   DateTime? _partnerLastSeen;
@@ -83,66 +82,111 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
   void initState() {
     super.initState();
     _currentSessionId = widget.sessionId;
+    _socket = ref.read(socketServiceProvider);
+    _activeSessionNotifier = ref.read(activeChatSessionProvider.notifier);
+
+    // Seed initial presence from inbox cache if already loaded
+    final existingSessions = ref.read(chatSessionsProvider).valueOrNull;
+    if (existingSessions != null) {
+      for (final s in existingSessions) {
+        if (s.partnerId == widget.partnerId || s.id == _currentSessionId) {
+          _partnerIsOnline = s.isOnline;
+          if (s.lastSeen != null) {
+            _partnerLastSeen = DateTime.tryParse(s.lastSeen!);
+          }
+          break;
+        }
+      }
+    }
 
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addObserver(this);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _setActiveChatSession(_currentSessionId);
 
-      _activeSessionNotifier = ref.read(activeChatSessionProvider.notifier);
-      _activeSessionNotifier?.state = _currentSessionId;
-
-      if (_currentSessionId != 'new_admin') {
+      if (!_currentSessionId.startsWith('new_') &&
+          widget.partnerId.isNotEmpty) {
         ref
             .read(chatMessagesProvider(_currentSessionId).notifier)
             .markAsRead(widget.partnerId);
       }
 
-      _socket = ref.read(socketServiceProvider);
-      _socket?.listen('user_typing', _onPartnerTyping);
-      _socket?.listen('user_stopped_typing', _onPartnerStoppedTyping);
-      _socket?.listen('user_status_changed', _onUserStatusChanged);
-      _socket?.listen('user_presence', _onUserStatusChanged);
+      _socket.listen('user_typing', _onPartnerTyping);
+      _socket.listen('user_stopped_typing', _onPartnerStoppedTyping);
+      _socket.listen('user_status_changed', _onUserStatusChanged);
+      _socket.listen('user_presence', _onUserStatusChanged);
 
       if (widget.partnerId.isNotEmpty && widget.partnerId != 'admin') {
-        _socket?.emit('check_presence', {'userId': widget.partnerId});
+        _socket.emit('check_presence', {'userId': widget.partnerId});
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.sessionId != oldWidget.sessionId) {
+      _currentSessionId = widget.sessionId;
+      _lastMarkedReadMessageId = null;
+      _setActiveChatSession(_currentSessionId);
+    }
+  }
+
+  void _setActiveChatSession(String sessionId) {
+    final cleanId = sessionId.trim();
+    if (cleanId.isEmpty) return;
+    final notifier = _activeSessionNotifier;
+
+    Future(() {
+      if (!mounted || !notifier.mounted) return;
+      notifier.state = cleanId;
+    });
+  }
+
+  void _emitStopTypingIfNeeded() {
+    _typingDebounce?.cancel();
+    _typingDebounce = null;
+    if (_isCurrentlyTyping && widget.partnerId.isNotEmpty) {
+      _isCurrentlyTyping = false;
+      _socket.emit('stop_typing', {'receiverId': widget.partnerId});
+    }
   }
 
   // ==========================================
   // REAL-TIME SOCKET HANDLERS
   // ==========================================
-
   void _onPartnerTyping(dynamic payload) {
-    if (!mounted) return;
+    if (!mounted || payload is! Map) return;
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
       if (data['userId']?.toString() == widget.partnerId) {
-        setState(() => _partnerIsTyping = true);
+        if (!_partnerIsTyping) {
+          setState(() => _partnerIsTyping = true);
+        }
         _scrollToBottom();
       }
     } catch (_) {}
   }
 
   void _onPartnerStoppedTyping(dynamic payload) {
-    if (!mounted) return;
+    if (!mounted || payload is! Map) return;
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
-      if (data['userId']?.toString() == widget.partnerId) {
+      final data = Map<String, dynamic>.from(payload);
+      if (data['userId']?.toString() == widget.partnerId && _partnerIsTyping) {
         setState(() => _partnerIsTyping = false);
       }
     } catch (_) {}
   }
 
   void _onUserStatusChanged(dynamic payload) {
-    if (!mounted) return;
+    if (!mounted || payload is! Map) return;
     try {
-      final data = Map<String, dynamic>.from(payload as Map);
+      final data = Map<String, dynamic>.from(payload);
       if (data['userId']?.toString() == widget.partnerId) {
         setState(() {
-          _partnerIsOnline = data['isOnline'] as bool? ?? false;
+          _partnerIsOnline = data['isOnline'] == true;
           final lastSeenStr = data['lastSeen']?.toString();
           if (lastSeenStr != null && lastSeenStr.isNotEmpty) {
             _partnerLastSeen = DateTime.tryParse(lastSeenStr);
@@ -157,13 +201,13 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
 
     if (!_isCurrentlyTyping) {
       _isCurrentlyTyping = true;
-      _socket?.emit('typing', {'receiverId': widget.partnerId});
+      _socket.emit('typing', {'receiverId': widget.partnerId});
     }
 
     _typingDebounce?.cancel();
     _typingDebounce = Timer(const Duration(seconds: 2), () {
       _isCurrentlyTyping = false;
-      _socket?.emit('stop_typing', {'receiverId': widget.partnerId});
+      _socket.emit('stop_typing', {'receiverId': widget.partnerId});
     });
   }
 
@@ -171,9 +215,10 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
       if (widget.partnerId.isNotEmpty && widget.partnerId != 'admin') {
-        _socket?.emit('check_presence', {'userId': widget.partnerId});
+        _socket.emit('check_presence', {'userId': widget.partnerId});
       }
-      if (_currentSessionId != 'new_admin') {
+      if (!_currentSessionId.startsWith('new_') &&
+          widget.partnerId.isNotEmpty) {
         ref
             .read(chatMessagesProvider(_currentSessionId).notifier)
             .markAsRead(widget.partnerId);
@@ -183,7 +228,6 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
 
   void _onScroll() {
     if (!_scrollController.hasClients) return;
-    // ✅ FIXED: Restored subtraction operator `- 200`
     if (_scrollController.position.pixels >=
         _scrollController.position.maxScrollExtent - 200) {
       ref.read(chatMessagesProvider(_currentSessionId).notifier).loadMore();
@@ -203,7 +247,6 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
   // ==========================================
   // IMAGE UPLOAD & SENDING
   // ==========================================
-
   Future<void> _pickAndUploadImage(ImageSource source) async {
     try {
       final XFile? image = await _picker.pickImage(
@@ -211,7 +254,7 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
         imageQuality: 70,
       );
 
-      if (image == null) return;
+      if (image == null || !mounted) return;
 
       setState(() => _isUploading = true);
 
@@ -221,6 +264,8 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
         sessionId: _currentSessionId,
       );
 
+      if (!mounted) return;
+
       final newSessionId = await ref
           .read(chatMessagesProvider(_currentSessionId).notifier)
           .sendMessage(
@@ -229,6 +274,7 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
             imageUrl: imageUrl,
           );
 
+      if (!mounted) return;
       _handleSessionUpgrade(newSessionId);
       _scrollToBottom();
     } catch (e) {
@@ -243,20 +289,20 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
     }
   }
 
-  // ✅ SILENTLY UPGRADE THE ROUTE IF WE JUST CREATED A SUPPORT SESSION
+  /// Upgrades any `new_*` placeholder route to the real DB session UUID
   void _handleSessionUpgrade(String? returnedSessionId) {
-    if (_currentSessionId == 'new_admin' &&
+    if (!mounted) return;
+    if (_currentSessionId.startsWith('new_') &&
         returnedSessionId != null &&
         returnedSessionId.isNotEmpty &&
-        returnedSessionId != 'new_admin') {
+        !returnedSessionId.startsWith('new_')) {
+      _isUpgradingSession = true;
       setState(() {
         _currentSessionId = returnedSessionId;
       });
 
-      // Update global active chat pointer
-      _activeSessionNotifier?.state = _currentSessionId;
+      _setActiveChatSession(_currentSessionId);
 
-      // ✅ FIXED: Use AppRoutes.chatDetail with query parameters matching app_router.dart
       final upgradedUri = Uri(
         path: '${AppRoutes.chatDetail}/$_currentSessionId',
         queryParameters: {
@@ -304,7 +350,6 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
   // ==========================================
   // UI BUILDERS
   // ==========================================
-
   Widget _buildDateSeparator(DateTime date) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -338,22 +383,28 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
     );
   }
 
-  Widget _buildAppBarTitle() {
+  Widget _buildAppBarTitle(ChatSessionModel? matchedSession) {
+    final displayName =
+        (widget.partnerName != null && widget.partnerName!.trim().isNotEmpty)
+        ? widget.partnerName!
+        : (matchedSession?.partnerName ??
+              'Чат ${widget.partnerId.length >= 6 ? widget.partnerId.substring(0, 6) : widget.partnerId}');
+    final displayAvatar = widget.partnerAvatar ?? matchedSession?.partnerAvatar;
+    final lowerName = displayName.toLowerCase();
     final isAdmin =
-        widget.partnerId == 'admin' ||
-        (widget.partnerName?.toLowerCase().contains('поддержк') ?? false);
+        matchedSession?.isAdmin ??
+        (widget.partnerId == 'admin' ||
+            lowerName.contains('поддержк') ||
+            lowerName.contains('админ'));
 
-    String statusText = _partnerIsTyping
-        ? 'Печатает...'
-        : (isAdmin ? 'Оператор онлайн' : 'Не в сети');
-
-    Color dotColor = _partnerIsTyping
+    String statusText = _partnerIsTyping ? 'Печатает...' : 'Не в сети';
+    final Color dotColor = _partnerIsTyping
         ? Colors.blueAccent
-        : ((_partnerIsOnline || isAdmin)
+        : (_partnerIsOnline
               ? Colors.greenAccent.shade400
               : Colors.grey.shade400);
 
-    if (!_partnerIsTyping && !isAdmin) {
+    if (!_partnerIsTyping) {
       if (_partnerIsOnline) {
         statusText = 'В сети';
       } else if (_partnerLastSeen != null) {
@@ -371,11 +422,12 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
           statusText =
               '${DateFormat('d MMM', 'ru').format(lastSeen)} в ${DateFormat('HH:mm').format(lastSeen)}';
         }
+      } else if (isAdmin) {
+        statusText = 'Служба поддержки Klinciti';
       }
     }
 
-    final hasAvatar =
-        widget.partnerAvatar != null && widget.partnerAvatar!.trim().isNotEmpty;
+    final hasAvatar = displayAvatar != null && displayAvatar.trim().isNotEmpty;
 
     return Row(
       children: [
@@ -385,8 +437,9 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
               radius: 18,
               backgroundColor: Colors.grey.shade200,
               backgroundImage: hasAvatar
-                  ? NetworkImage(widget.partnerAvatar!)
+                  ? ResizeImage(NetworkImage(displayAvatar), width: 100)
                   : null,
+              onBackgroundImageError: hasAvatar ? (_, __) {} : null,
               child: !hasAvatar
                   ? Icon(
                       isAdmin ? Icons.support_agent : Icons.person,
@@ -417,10 +470,7 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Text(
-                (widget.partnerName != null &&
-                        widget.partnerName!.trim().isNotEmpty)
-                    ? widget.partnerName!
-                    : 'Чат ${widget.partnerId.length >= 6 ? widget.partnerId.substring(0, 6) : widget.partnerId}',
+                displayName,
                 style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w600,
@@ -434,12 +484,14 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
                 statusText,
                 style: TextStyle(
                   fontSize: 12,
-                  fontWeight: _partnerIsTyping
+                  fontWeight: (_partnerIsTyping || _partnerIsOnline)
                       ? FontWeight.w600
                       : FontWeight.normal,
                   color: _partnerIsTyping
                       ? Colors.blueAccent.shade700
-                      : Colors.grey.shade600,
+                      : (_partnerIsOnline
+                            ? Colors.green.shade700
+                            : Colors.grey.shade600),
                 ),
               ),
             ],
@@ -451,20 +503,27 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
 
   @override
   void dispose() {
-    _typingDebounce?.cancel();
-    if (_isCurrentlyTyping && widget.partnerId.isNotEmpty) {
-      _socket?.emit('stop_typing', {'receiverId': widget.partnerId});
+    _emitStopTypingIfNeeded();
+
+    // Defer provider reset to event queue so it runs strictly after widget tree unmount
+    if (!_isUpgradingSession) {
+      final notifier = _activeSessionNotifier;
+      final sessionToClear = _currentSessionId;
+      Future(() {
+        if (notifier.mounted && notifier.state == sessionToClear) {
+          notifier.state = null;
+        }
+      });
     }
 
-    // ✅ FIXED: Use cached references instead of ref.read() inside dispose()
-    _activeSessionNotifier?.state = null;
     WidgetsBinding.instance.removeObserver(this);
+    _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
 
-    _socket?.stopListening('user_typing', _onPartnerTyping);
-    _socket?.stopListening('user_stopped_typing', _onPartnerStoppedTyping);
-    _socket?.stopListening('user_status_changed', _onUserStatusChanged);
-    _socket?.stopListening('user_presence', _onUserStatusChanged);
+    _socket.stopListening('user_typing', _onPartnerTyping);
+    _socket.stopListening('user_stopped_typing', _onPartnerStoppedTyping);
+    _socket.stopListening('user_status_changed', _onUserStatusChanged);
+    _socket.stopListening('user_presence', _onUserStatusChanged);
 
     super.dispose();
   }
@@ -475,16 +534,38 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
     final currentUser = ref.watch(currentUserProvider);
     final currentUserId = currentUser?['id']?.toString() ?? '';
 
+    final allSessions = ref.watch(chatSessionsProvider).valueOrNull ?? const [];
+    ChatSessionModel? matchedSession;
+    for (final s in allSessions) {
+      if (s.id == _currentSessionId || s.partnerId == widget.partnerId) {
+        matchedSession = s;
+        break;
+      }
+    }
+
     ref.listen(chatMessagesProvider(_currentSessionId), (previous, next) {
       final currentMessages = next.valueOrNull;
       final previousMessages = previous?.valueOrNull;
 
-      if (currentMessages != null && previousMessages != null) {
-        if (currentMessages.length > previousMessages.length) {
-          if (_scrollController.hasClients && _scrollController.offset < 100) {
-            _scrollToBottom();
-          }
+      if (currentMessages == null || currentMessages.isEmpty) return;
+
+      if (previousMessages != null &&
+          currentMessages.length > previousMessages.length) {
+        if (_scrollController.hasClients && _scrollController.offset < 100) {
+          _scrollToBottom();
         }
+      }
+
+      // Deduplicated markAsRead for incoming unread messages (NEWEST-FIRST)
+      final latest = currentMessages.first;
+      if (!_currentSessionId.startsWith('new_') &&
+          latest.senderId == widget.partnerId &&
+          !latest.isRead &&
+          _lastMarkedReadMessageId != latest.id) {
+        _lastMarkedReadMessageId = latest.id;
+        ref
+            .read(chatMessagesProvider(_currentSessionId).notifier)
+            .markAsRead(widget.partnerId);
       }
     });
 
@@ -494,11 +575,10 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
         titleSpacing: 0,
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
-        title: _buildAppBarTitle(),
+        title: _buildAppBarTitle(matchedSession),
       ),
       body: Column(
         children: [
-          // Optional Job Context Bar when opened from JobDetailScreen
           if (widget.jobId != null && widget.jobId!.isNotEmpty)
             InkWell(
               onTap: () =>
@@ -562,20 +642,6 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
                   );
                 }
 
-                if (messages.isNotEmpty &&
-                    messages.first.senderId == widget.partnerId &&
-                    !messages.first.isRead) {
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (mounted) {
-                      ref
-                          .read(
-                            chatMessagesProvider(_currentSessionId).notifier,
-                          )
-                          .markAsRead(widget.partnerId);
-                    }
-                  });
-                }
-
                 return ListView.builder(
                   controller: _scrollController,
                   reverse: true,
@@ -623,7 +689,6 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
 
                     bool showDateSeparator = false;
 
-                    // ✅ FIXED: Restored subtraction operator `- 1`
                     if (index == messages.length - 1) {
                       showDateSeparator = true;
                     } else {
@@ -660,18 +725,21 @@ class _ChatDetailScreenState extends ConsumerState<ChatDetailScreen>
           ChatInput(
             isUploading: _isUploading,
             onSend: (text) async {
-              _typingDebounce?.cancel();
-              if (_isCurrentlyTyping) {
-                _isCurrentlyTyping = false;
-                _socket?.emit('stop_typing', {'receiverId': widget.partnerId});
+              _emitStopTypingIfNeeded();
+              try {
+                final newSessionId = await ref
+                    .read(chatMessagesProvider(_currentSessionId).notifier)
+                    .sendMessage(text: text, receiverId: widget.partnerId);
+
+                if (!mounted) return;
+                _handleSessionUpgrade(newSessionId);
+                _scrollToBottom();
+              } catch (e) {
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Ошибка отправки сообщения: $e')),
+                );
               }
-
-              final newSessionId = await ref
-                  .read(chatMessagesProvider(_currentSessionId).notifier)
-                  .sendMessage(text: text, receiverId: widget.partnerId);
-
-              _handleSessionUpgrade(newSessionId);
-              _scrollToBottom();
             },
             onTyping: _handleUserTyping,
             onAttachmentPressed: _showAttachmentOptions,

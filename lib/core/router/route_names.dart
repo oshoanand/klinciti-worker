@@ -32,4 +32,6 @@ class AppRoutes {
 
   static const String paymentMethods = '/profile/payment-methods';
   static const String workerTransactions = '/profile/transactions';
+
+  static const String workerWallet = '/wallet';
 }

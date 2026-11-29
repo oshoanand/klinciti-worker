@@ -28,7 +28,6 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
   bool _isSubmitting = false;
   String? _errorMessage;
 
-  // Uploaded MinIO public URLs
   final Map<String, String?> _uploadedUrls = {
     'id_front': null,
     'id_back': null,
@@ -36,7 +35,6 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
     'drivers_license': null,
   };
 
-  // Local files for instant UI preview
   final Map<String, File?> _localFiles = {
     'id_front': null,
     'id_back': null,
@@ -44,7 +42,6 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
     'drivers_license': null,
   };
 
-  // Per-document loading state
   final Map<String, bool> _uploadingState = {
     'id_front': false,
     'id_back': false,
@@ -53,18 +50,45 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
   };
 
   @override
+  void initState() {
+    super.initState();
+    // Restore Step 3 fields if returning from Step 4
+    final state = ref.read(registrationProvider);
+    if (state.dateOfBirth != null) {
+      _selectedDob = state.dateOfBirth;
+      final d = state.dateOfBirth!;
+      _dobDisplayController.text =
+          '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}.${d.year}';
+    }
+    if (state.passportNumber != null && state.passportNumber!.isNotEmpty) {
+      _passportController.text = state.passportNumber!;
+    }
+    for (final entry in state.uploadedDocUrls.entries) {
+      if (_uploadedUrls.containsKey(entry.key)) {
+        _uploadedUrls[entry.key] = entry.value;
+      }
+    }
+  }
+
+  @override
   void dispose() {
     _dobDisplayController.dispose();
     _passportController.dispose();
     super.dispose();
   }
 
-  // ==========================================
-  // DATE OF BIRTH PICKER (18+ Validation)
-  // ==========================================
+  void _syncStep3Draft() {
+    ref
+        .read(registrationProvider.notifier)
+        .updateStep3(
+          dateOfBirth: _selectedDob,
+          passportNumber: _passportController.text.trim(),
+          uploadedDocUrls: _uploadedUrls,
+        );
+  }
+
   Future<void> _pickDateOfBirth() async {
     final now = DateTime.now();
-    // ✅ FIXED: Restored subtraction operator `-`
     final maxDate = DateTime(now.year - 18, now.month, now.day);
     final initialDate =
         _selectedDob ?? DateTime(now.year - 25, now.month, now.day);
@@ -77,19 +101,17 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       helpText: 'Выберите дату рождения (18+)',
     );
 
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() {
         _selectedDob = picked;
         final day = picked.day.toString().padLeft(2, '0');
         final month = picked.month.toString().padLeft(2, '0');
         _dobDisplayController.text = '$day.$month.${picked.year}';
       });
+      _syncStep3Draft();
     }
   }
 
-  // ==========================================
-  // BOTTOM SHEET: CAMERA OR GALLERY
-  // ==========================================
   Future<void> _showImageSourceSheet(String docType, String title) async {
     final ImageSource? source = await showModalBottomSheet<ImageSource>(
       context: context,
@@ -163,6 +185,7 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                         _uploadedUrls[docType] = null;
                         _localFiles[docType] = null;
                       });
+                      _syncStep3Draft();
                     },
                   ),
               ],
@@ -172,18 +195,17 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       },
     );
 
-    if (source != null) {
+    if (source != null && mounted) {
       await _pickAndUploadDocument(docType, source);
     }
   }
 
-  // ==========================================
-  // PICK & UPLOAD TO MINIO
-  // ==========================================
   Future<void> _pickAndUploadDocument(
     String docType,
     ImageSource source,
   ) async {
+    final previousLocalFile = _localFiles[docType];
+
     try {
       final XFile? pickedFile = await _picker.pickImage(
         source: source,
@@ -193,7 +215,7 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
             : CameraDevice.rear,
       );
 
-      if (pickedFile == null) return;
+      if (pickedFile == null || !mounted) return;
 
       final file = File(pickedFile.path);
 
@@ -212,16 +234,17 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       setState(() {
         _uploadedUrls[docType] = publicUrl;
       });
+      _syncStep3Draft();
     } on ApiException catch (e) {
       if (mounted) {
-        setState(() => _localFiles[docType] = null);
+        setState(() => _localFiles[docType] = previousLocalFile);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(e.message), backgroundColor: Colors.red),
         );
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _localFiles[docType] = null);
+        setState(() => _localFiles[docType] = previousLocalFile);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Не удалось загрузить фото: $e'),
@@ -236,13 +259,10 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
     }
   }
 
-  // ==========================================
-  // FULLSCREEN PREVIEW DIALOG
-  // ==========================================
   void _showImagePreview(String title, File? localFile, String? networkUrl) {
     if (localFile == null && networkUrl == null) return;
 
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (ctx) => Dialog(
         insetPadding: const EdgeInsets.all(16),
@@ -250,7 +270,12 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             AppBar(
-              title: Text(title, style: const TextStyle(fontSize: 16)),
+              title: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 16),
+              ),
               automaticallyImplyLeading: false,
               actions: [
                 IconButton(
@@ -263,7 +288,14 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
               child: InteractiveViewer(
                 child: localFile != null
                     ? Image.file(localFile, fit: BoxFit.contain)
-                    : Image.network(networkUrl!, fit: BoxFit.contain),
+                    : Image.network(
+                        networkUrl!,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => const Padding(
+                          padding: EdgeInsets.all(32),
+                          child: Icon(Icons.broken_image_outlined, size: 48),
+                        ),
+                      ),
               ),
             ),
           ],
@@ -272,10 +304,11 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
     );
   }
 
-  // ==========================================
-  // SUBMIT STEP 3 TO FASTIFY BACKEND
-  // ==========================================
   Future<void> _submit() async {
+    final anyUploading = _uploadingState.values.any((v) => v);
+    if (_isSubmitting || anyUploading) return;
+    FocusScope.of(context).unfocus();
+
     if (!_formKey.currentState!.validate()) return;
 
     if (_selectedDob == null) {
@@ -295,13 +328,14 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       return;
     }
 
+    _syncStep3Draft();
+
     setState(() {
       _isSubmitting = true;
       _errorMessage = null;
     });
 
     try {
-      // Format YYYY-MM-DD for backend `new Date(data.dateOfBirth)`
       final isoDob =
           '${_selectedDob!.year}-${_selectedDob!.month.toString().padLeft(2, '0')}-${_selectedDob!.day.toString().padLeft(2, '0')}';
 
@@ -320,14 +354,9 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
 
       await ref.read(registrationApiProvider).submitStep3(payload);
 
-      // Update local user state so onboardingStep is in sync
-      final currentUser = ref.read(currentUserProvider);
-      if (currentUser != null) {
-        ref.read(currentUserProvider.notifier).state = {
-          ...currentUser,
-          'onboardingStep': 4,
-        };
-      }
+      await ref.read(authControllerProvider).updateCurrentUser({
+        'onboardingStep': 4,
+      });
 
       if (mounted) {
         context.go(AppRoutes.workerStep4);
@@ -347,9 +376,6 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
     }
   }
 
-  // ==========================================
-  // DOCUMENT CARD WIDGET
-  // ==========================================
   Widget _buildDocumentCard({
     required String docType,
     required String title,
@@ -380,7 +406,6 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
           padding: const EdgeInsets.all(12),
           child: Row(
             children: [
-              // Thumbnail / Spinner / Icon
               GestureDetector(
                 onTap: isUploaded
                     ? () => _showImagePreview(title, localFile, uploadedUrl)
@@ -404,10 +429,19 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                           ),
                         )
                       : (localFile != null
-                            ? Image.file(localFile, fit: BoxFit.cover)
+                            ? Image.file(
+                                localFile,
+                                width: 56,
+                                height: 56,
+                                cacheWidth: 160,
+                                fit: BoxFit.cover,
+                              )
                             : (isUploaded
                                   ? Image.network(
                                       uploadedUrl,
+                                      width: 56,
+                                      height: 56,
+                                      cacheWidth: 160,
                                       fit: BoxFit.cover,
                                       errorBuilder: (_, __, ___) => const Icon(
                                         Icons.check_circle,
@@ -422,9 +456,8 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                                     ))),
                 ),
               ),
-              const SizedBox(width: 14),
+              const SizedBox(width: 12),
 
-              // Title & Status Text
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -434,13 +467,16 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                         Expanded(
                           child: Text(
                             title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontWeight: FontWeight.w600,
                               fontSize: 15,
                             ),
                           ),
                         ),
-                        if (isRequired)
+                        if (isRequired) ...[
+                          const SizedBox(width: 6),
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 6,
@@ -463,6 +499,7 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                               ),
                             ),
                           ),
+                        ],
                       ],
                     ),
                     const SizedBox(height: 4),
@@ -472,6 +509,8 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                           : (isUploaded
                                 ? 'Нажмите, чтобы переснять или заменить'
                                 : subtitle),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 13,
                         color: isUploaded
@@ -484,7 +523,6 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
               ),
               const SizedBox(width: 8),
 
-              // Action Icon
               Icon(
                 isUploaded ? Icons.edit_outlined : Icons.add_a_photo_outlined,
                 color: isUploaded ? Colors.green.shade700 : Colors.blue,
@@ -508,6 +546,8 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
         elevation: 0,
         title: const Text(
           'Документы (Шаг 3/4)',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontWeight: FontWeight.bold,
             fontSize: 18,
@@ -517,14 +557,20 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: Color(0xFF0F172A)),
           tooltip: 'Назад к шагу 2',
-          onPressed: () => context.go(AppRoutes.workerStep2),
+          onPressed: (_isSubmitting || anyUploading)
+              ? null
+              : () {
+                  _syncStep3Draft();
+                  context.go(AppRoutes.workerStep2);
+                },
         ),
       ),
       body: SafeArea(
         child: Form(
           key: _formKey,
           child: ListView(
-            padding: const EdgeInsets.all(24),
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
             children: [
               const Text(
                 'Паспортные данные',
@@ -541,7 +587,6 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
               ),
               const SizedBox(height: 16),
 
-              // Date of Birth Field
               TextFormField(
                 controller: _dobDisplayController,
                 readOnly: true,
@@ -549,6 +594,7 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                 decoration: InputDecoration(
                   labelText: 'Дата рождения *',
                   hintText: 'ДД.ММ.ГГГГ',
+                  errorMaxLines: 2,
                   prefixIcon: const Icon(Icons.calendar_today_outlined),
                   filled: true,
                   fillColor: Colors.white,
@@ -561,11 +607,11 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
               ),
               const SizedBox(height: 16),
 
-              // Passport Number Field
               TextFormField(
                 controller: _passportController,
                 keyboardType: TextInputType.text,
                 textCapitalization: TextCapitalization.characters,
+                onChanged: (_) => _syncStep3Draft(),
                 inputFormatters: [
                   FilteringTextInputFormatter.allow(
                     RegExp(r'[0-9A-Za-zА-Яа-я\s-]'),
@@ -575,6 +621,7 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                 decoration: InputDecoration(
                   labelText: 'Серия и номер паспорта *',
                   hintText: 'Например: 4510 123456',
+                  errorMaxLines: 2,
                   prefixIcon: const Icon(Icons.badge_outlined),
                   filled: true,
                   fillColor: Colors.white,
@@ -678,6 +725,8 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
                           anyUploading
                               ? 'Дождитесь загрузки фото...'
                               : 'Продолжить (Шаг 4/4)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.bold,

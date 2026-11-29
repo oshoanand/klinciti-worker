@@ -30,20 +30,27 @@ class _PendingReviewScreenState extends ConsumerState<PendingReviewScreen> {
       final modStatus =
           (status['moderationStatus'] ?? status['moderation_status'])
               ?.toString()
+              .trim()
               .toUpperCase();
       final rejectionReason =
           (status['rejectionReason'] ?? status['rejection_reason'])?.toString();
 
-      // Sync local user state so app_router.dart redirect guard has the latest status
-      final currentUser = ref.read(currentUserProvider);
-      if (currentUser != null && modStatus != null) {
-        ref.read(currentUserProvider.notifier).state = {
-          ...currentUser,
+      if (modStatus != null && modStatus.isNotEmpty) {
+        await ref.read(authControllerProvider).updateCurrentUser({
           'moderationStatus': modStatus,
-          if (modStatus == 'APPROVED') 'auth_status': 'ACTIVE',
-          if (rejectionReason != null) 'rejectionReason': rejectionReason,
-        };
+          'moderation_status': modStatus,
+          'onboardingCompleted': true,
+          'onboarding_completed': true,
+          'requiresOnboarding': false,
+          if (modStatus == 'APPROVED') ...{
+            'auth_status': 'ACTIVE',
+            'authStatus': 'ACTIVE',
+          },
+          'rejectionReason': rejectionReason,
+        });
       }
+
+      if (!mounted) return;
 
       if (modStatus == 'APPROVED') {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -94,6 +101,8 @@ class _PendingReviewScreenState extends ConsumerState<PendingReviewScreen> {
         elevation: 0,
         title: const Text(
           'Проверка профиля',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontWeight: FontWeight.bold,
             fontSize: 18,
@@ -110,99 +119,115 @@ class _PendingReviewScreenState extends ConsumerState<PendingReviewScreen> {
         ],
       ),
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(28.0),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(
-                child: Container(
-                  width: 96,
-                  height: 96,
-                  decoration: BoxDecoration(
-                    color: Colors.orange.shade50,
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    LucideIcons.clock,
-                    size: 48,
-                    color: Colors.orange.shade600,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 28),
-              const Text(
-                'Анкета на модерации',
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.w900,
-                  color: Color(0xFF0F172A),
-                ),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                'Мы проверяем ваши документы. Обычно это занимает от 1 до 24 часов. Мы пришлем push-уведомление, как только аккаунт будет активирован.',
-                style: TextStyle(
-                  fontSize: 15,
-                  color: Colors.grey.shade600,
-                  height: 1.45,
-                ),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 36),
-              SizedBox(
-                height: 54,
-                child: ElevatedButton.icon(
-                  onPressed: _isChecking ? null : _checkStatus,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF0F172A),
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final minHeight = (constraints.maxHeight - 56).clamp(
+              0.0,
+              double.infinity,
+            );
+            return SingleChildScrollView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.all(28.0),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: minHeight),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 96,
+                        height: 96,
+                        decoration: BoxDecoration(
+                          color: Colors.orange.shade50,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          LucideIcons.clock,
+                          size: 48,
+                          color: Colors.orange.shade600,
+                        ),
+                      ),
                     ),
-                  ),
-                  icon: _isChecking
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
+                    const SizedBox(height: 28),
+                    const Text(
+                      'Анкета на модерации',
+                      style: TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w900,
+                        color: Color(0xFF0F172A),
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Мы проверяем ваши документы. Обычно это занимает от 1 до 24 часов. Мы пришлем push-уведомление, как только аккаунт будет активирован.',
+                      style: TextStyle(
+                        fontSize: 15,
+                        color: Colors.grey.shade600,
+                        height: 1.45,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 36),
+                    SizedBox(
+                      height: 54,
+                      child: ElevatedButton.icon(
+                        onPressed: _isChecking ? null : _checkStatus,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF0F172A),
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
                           ),
-                        )
-                      : const Icon(LucideIcons.refresh_cw, size: 18),
-                  label: Text(
-                    _isChecking ? 'Проверяем...' : 'Обновить статус',
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
+                        ),
+                        icon: _isChecking
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(LucideIcons.refresh_cw, size: 18),
+                        label: Text(
+                          _isChecking ? 'Проверяем...' : 'Обновить статус',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: 52,
+                      child: OutlinedButton.icon(
+                        onPressed: () => context.push(AppRoutes.support),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF0F172A),
+                          side: const BorderSide(color: Color(0xFFCBD5E1)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                        ),
+                        icon: const Icon(LucideIcons.headphones, size: 18),
+                        label: const Text(
+                          'Написать в поддержку',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 52,
-                child: OutlinedButton.icon(
-                  onPressed: () => context.push(AppRoutes.support),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: const Color(0xFF0F172A),
-                    side: const BorderSide(color: Color(0xFFCBD5E1)),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                  icon: const Icon(LucideIcons.headphones, size: 18),
-                  label: const Text(
-                    'Написать в поддержку',
-                    style: TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                ),
-              ),
-            ],
-          ),
+            );
+          },
         ),
       ),
     );

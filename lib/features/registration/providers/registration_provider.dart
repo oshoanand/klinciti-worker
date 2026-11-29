@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
 import '../../../core/network/uploader_service.dart';
+import '../../auth/providers/auth_provider.dart';
 import '../data/category_model.dart';
 
 typedef JsonMap = Map<String, dynamic>;
@@ -37,7 +38,14 @@ class RegistrationState {
   final String? experience;
   final String? description;
   final bool? hasVehicle;
+  final String? vehicleModel;
+  final String? vehicleNumber;
   final List<String> selectedCategoryIds;
+
+  // Данные Шага 3 (KYC документы — сохраняются при возврате с Шага 4)
+  final DateTime? dateOfBirth;
+  final String? passportNumber;
+  final Map<String, String?> uploadedDocUrls;
 
   // Данные Шага 4 (Банковские реквизиты РФ)
   final String? bankName;
@@ -54,7 +62,12 @@ class RegistrationState {
     this.experience,
     this.description,
     this.hasVehicle,
+    this.vehicleModel,
+    this.vehicleNumber,
     this.selectedCategoryIds = const [],
+    this.dateOfBirth,
+    this.passportNumber,
+    this.uploadedDocUrls = const {},
     this.bankName,
     this.bankBik,
     this.checkingAccount,
@@ -65,12 +78,20 @@ class RegistrationState {
     LegalType? legalType,
     String? inn,
     String? companyName,
+    bool clearCompanyName = false,
     String? city,
     String? address,
     String? experience,
     String? description,
     bool? hasVehicle,
+    String? vehicleModel,
+    bool clearVehicleModel = false,
+    String? vehicleNumber,
+    bool clearVehicleNumber = false,
     List<String>? selectedCategoryIds,
+    DateTime? dateOfBirth,
+    String? passportNumber,
+    Map<String, String?>? uploadedDocUrls,
     String? bankName,
     String? bankBik,
     String? checkingAccount,
@@ -79,13 +100,22 @@ class RegistrationState {
     return RegistrationState(
       legalType: legalType ?? this.legalType,
       inn: inn ?? this.inn,
-      companyName: companyName ?? this.companyName,
+      companyName: clearCompanyName ? null : (companyName ?? this.companyName),
       city: city ?? this.city,
       address: address ?? this.address,
       experience: experience ?? this.experience,
       description: description ?? this.description,
       hasVehicle: hasVehicle ?? this.hasVehicle,
+      vehicleModel: clearVehicleModel
+          ? null
+          : (vehicleModel ?? this.vehicleModel),
+      vehicleNumber: clearVehicleNumber
+          ? null
+          : (vehicleNumber ?? this.vehicleNumber),
       selectedCategoryIds: selectedCategoryIds ?? this.selectedCategoryIds,
+      dateOfBirth: dateOfBirth ?? this.dateOfBirth,
+      passportNumber: passportNumber ?? this.passportNumber,
+      uploadedDocUrls: uploadedDocUrls ?? this.uploadedDocUrls,
       bankName: bankName ?? this.bankName,
       bankBik: bankBik ?? this.bankBik,
       checkingAccount: checkingAccount ?? this.checkingAccount,
@@ -97,14 +127,11 @@ class RegistrationState {
 // ==========================================
 // 2. ПРОВАЙДЕРЫ
 // ==========================================
-
-// Провайдер состояния формы (используется на экранах)
 final registrationProvider =
     NotifierProvider<RegistrationNotifier, RegistrationState>(() {
       return RegistrationNotifier();
     });
 
-// Провайдер API контроллера
 final registrationApiProvider = Provider<RegistrationController>((ref) {
   return RegistrationController(
     ref.watch(apiClientProvider),
@@ -115,15 +142,18 @@ final registrationApiProvider = Provider<RegistrationController>((ref) {
 final categoriesTreeProvider = FutureProvider.autoDispose<List<CategoryModel>>((
   ref,
 ) async {
-  return ref.read(registrationApiProvider).fetchCategories();
+  return ref.watch(registrationApiProvider).fetchCategories();
 });
 
 // ==========================================
-// 3. NOTIFIER (Локальное сохранение данных между экранами)
+// 3. NOTIFIER (Сбрасывается при выходе / смене аккаунта)
 // ==========================================
 class RegistrationNotifier extends Notifier<RegistrationState> {
   @override
   RegistrationState build() {
+    // Wipe in-progress onboarding form data whenever the user logs out or switches accounts
+    ref.watch(authSessionEpochProvider);
+    ref.watch(currentUserProvider.select((u) => u?['id']?.toString().trim()));
     return const RegistrationState();
   }
 
@@ -136,16 +166,46 @@ class RegistrationNotifier extends Notifier<RegistrationState> {
     required String experience,
     required String description,
     required bool hasVehicle,
+    String? vehicleModel,
+    String? vehicleNumber,
   }) {
+    final cleanCompany = companyName?.trim();
+    final cleanModel = vehicleModel?.trim();
+    final cleanNumber = vehicleNumber?.trim().toUpperCase();
+
     state = state.copyWith(
       legalType: legalType,
       inn: inn,
-      companyName: companyName,
+      companyName: cleanCompany,
+      clearCompanyName:
+          legalType == LegalType.selfEmployed ||
+          cleanCompany == null ||
+          cleanCompany.isEmpty,
       city: city,
       address: address,
       experience: experience,
       description: description,
       hasVehicle: hasVehicle,
+      vehicleModel: hasVehicle ? cleanModel : null,
+      clearVehicleModel:
+          !hasVehicle || cleanModel == null || cleanModel.isEmpty,
+      vehicleNumber: hasVehicle ? cleanNumber : null,
+      clearVehicleNumber:
+          !hasVehicle || cleanNumber == null || cleanNumber.isEmpty,
+    );
+  }
+
+  void updateStep3({
+    DateTime? dateOfBirth,
+    String? passportNumber,
+    Map<String, String?>? uploadedDocUrls,
+  }) {
+    state = state.copyWith(
+      dateOfBirth: dateOfBirth,
+      passportNumber: passportNumber,
+      uploadedDocUrls: uploadedDocUrls != null
+          ? Map<String, String?>.from(uploadedDocUrls)
+          : null,
     );
   }
 
@@ -164,27 +224,31 @@ class RegistrationNotifier extends Notifier<RegistrationState> {
   }
 
   void updateCategories(List<String> categoryIds) {
-    state = state.copyWith(selectedCategoryIds: categoryIds);
+    state = state.copyWith(selectedCategoryIds: List<String>.from(categoryIds));
   }
 
-  // Методы отправки, которые собирают данные из state и передают в API
   Future<void> submitStep2ToServer() async {
-    final payload = {
+    final hasVehicle = state.hasVehicle ?? false;
+    final payload = <String, dynamic>{
       'legalType': state.legalType?.toBackendString(),
       'inn': state.inn,
-      'companyName': state.companyName,
+      'companyName': state.legalType == LegalType.selfEmployed
+          ? null
+          : state.companyName,
       'city': state.city,
       'address': state.address,
       'experience': state.experience,
       'description': state.description,
-      'hasVehicle': state.hasVehicle,
+      'hasVehicle': hasVehicle,
+      'vehicleModel': hasVehicle ? state.vehicleModel : null,
+      'vehicleNumber': hasVehicle ? state.vehicleNumber : null,
       'categoryIds': state.selectedCategoryIds,
     };
     await ref.read(registrationApiProvider).submitStep2(payload);
   }
 
   Future<void> submitStep4ToServer() async {
-    final payload = {
+    final payload = <String, dynamic>{
       'bankName': state.bankName,
       'bankBik': state.bankBik,
       'checkingAccount': state.checkingAccount,
@@ -206,7 +270,12 @@ class RegistrationController {
   Future<JsonMap> checkStatus() async {
     try {
       final response = await _api.dio.get('/workers/onboarding/status');
-      return Map<String, dynamic>.from(response.data as Map);
+      final raw = response.data is Map
+          ? Map<String, dynamic>.from(response.data as Map)
+          : <String, dynamic>{};
+      return raw['data'] is Map
+          ? Map<String, dynamic>.from(raw['data'] as Map)
+          : raw;
     } catch (e) {
       throw ApiException.fromDioException(e);
     }
@@ -220,15 +289,15 @@ class RegistrationController {
       final List<dynamic> list = rawData is List
           ? rawData
           : (rawData is Map && rawData['categories'] is List
-                ? rawData['categories'] as List
+                ? rawData['categories'] as List<dynamic>
                 : (rawData is Map && rawData['data'] is List
-                      ? rawData['data'] as List
+                      ? rawData['data'] as List<dynamic>
                       : const []));
 
       final parsed = list
+          .whereType()
           .map(
-            (json) =>
-                CategoryModel.fromJson(Map<String, dynamic>.from(json as Map)),
+            (json) => CategoryModel.fromJson(Map<String, dynamic>.from(json)),
           )
           .toList();
 

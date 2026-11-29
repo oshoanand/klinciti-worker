@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.klinciti.app"
+    namespace = "com.klinciti.worker"
     // ✅ CHANGED: Hardcoded to 36 to fix the flutter_ringtone_player error
     compileSdk = 36
     ndkVersion = flutter.ndkVersion
@@ -18,7 +18,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.klinciti.app"
+        applicationId = "com.klinciti.worker"
         minSdk = flutter.minSdkVersion 
         // ✅ CHANGED: Hardcoded to 36 to match compileSdk
         targetSdk = 36

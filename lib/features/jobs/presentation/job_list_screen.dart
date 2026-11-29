@@ -4,10 +4,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
 import '../../../shared/widgets/global_error_widget.dart';
 import '../data/job_model.dart';
 import '../providers/job_provider.dart';
-import '../../../core/router/route_names.dart';
 
 class JobListScreen extends ConsumerWidget {
   final String status;
@@ -62,42 +62,63 @@ class JobListScreen extends ConsumerWidget {
     }
   }
 
+  Future<void> _safeRefresh(WidgetRef ref, String normalizedStatus) async {
+    ref.invalidate(jobsByStatusProvider(normalizedStatus));
+    try {
+      await ref.read(jobsByStatusProvider(normalizedStatus).future);
+    } catch (_) {
+      // Error state is rendered by jobsAsync.when
+    }
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final normalizedStatus = _normalizeStatus(status);
     final jobsAsync = ref.watch(jobsByStatusProvider(normalizedStatus));
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
         title: Text(
           _getTitle(normalizedStatus),
-          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+          style: const TextStyle(
+            fontWeight: FontWeight.bold,
+            fontSize: 18,
+            color: Color(0xFF0F172A),
+          ),
         ),
         backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back),
-          onPressed: () => context.pop(),
+          icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
+          onPressed: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go(AppRoutes.jobDashboard);
+            }
+          },
         ),
       ),
       body: RefreshIndicator(
-        onRefresh: () =>
-            ref.refresh(jobsByStatusProvider(normalizedStatus).future),
+        color: const Color(0xFF0F172A),
+        onRefresh: () => _safeRefresh(ref, normalizedStatus),
         child: jobsAsync.when(
           loading: () => const Center(child: CircularProgressIndicator()),
           error: (err, _) => GlobalErrorWidget(
             message: ApiException.fromDioException(err).message,
-            onRetry: () =>
-                ref.refresh(jobsByStatusProvider(normalizedStatus).future),
+            onRetry: () => _safeRefresh(ref, normalizedStatus),
           ),
           data: (paginated) {
             final jobs = paginated.jobs;
 
             if (jobs.isEmpty) {
               return ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
                 children: [
-                  SizedBox(height: MediaQuery.of(context).size.height * 0.25),
+                  SizedBox(height: MediaQuery.sizeOf(context).height * 0.25),
                   Center(
                     child: Column(
                       children: [
@@ -122,13 +143,13 @@ class JobListScreen extends ConsumerWidget {
             }
 
             return ListView.builder(
-              padding: const EdgeInsets.all(16),
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: EdgeInsets.fromLTRB(16, 16, 16, bottomInset + 24),
               itemCount: jobs.length,
               itemBuilder: (context, index) {
                 final job = jobs[index];
                 return _JobCard(
                   job: job,
-
                   onTap: () => context.push('${AppRoutes.jobDetail}/${job.id}'),
                 );
               },
@@ -148,8 +169,9 @@ class _JobCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final dateStr = job.createdAt != null
-        ? '${job.createdAt!.day.toString().padLeft(2, '0')}.${job.createdAt!.month.toString().padLeft(2, '0')}.${job.createdAt!.year}'
+    final localCreated = job.createdAt?.toLocal();
+    final dateStr = localCreated != null
+        ? '${localCreated.day.toString().padLeft(2, '0')}.${localCreated.month.toString().padLeft(2, '0')}.${localCreated.year}'
         : '';
 
     return Container(
@@ -191,8 +213,43 @@ class _JobCard extends StatelessWidget {
                   ),
                 ],
               ),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: job.isCashJob
+                      ? const Color(0xFFECFDF5)
+                      : const Color(0xFFEFF6FF),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      job.isCashJob
+                          ? LucideIcons.banknote
+                          : LucideIcons.credit_card,
+                      size: 13,
+                      color: job.isCashJob
+                          ? const Color(0xFF059669)
+                          : const Color(0xFF2563EB),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      job.isCashJob ? 'Наличные' : 'Карта онлайн',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: job.isCashJob
+                            ? const Color(0xFF059669)
+                            : const Color(0xFF2563EB),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               if (job.description.isNotEmpty) ...[
-                const SizedBox(height: 6),
+                const SizedBox(height: 8),
                 Text(
                   job.description,
                   maxLines: 2,
