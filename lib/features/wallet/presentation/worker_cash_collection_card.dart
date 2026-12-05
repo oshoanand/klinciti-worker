@@ -1,60 +1,70 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../core/network/api_exceptions.dart';
-import '../../../core/router/route_names.dart';
 import '../providers/worker_wallet_provider.dart';
 
 class WorkerCashCollectionCard extends ConsumerWidget {
   final String jobId;
-  final String workerId;
-  final String paymentStatus; // 'CASH_DUE' | 'CASH_CONFIRMED' | 'DISPUTED'
+  final String? workerId;
+  final String jobStatus;
+  final String paymentMethod;
+  final String? paymentStatus;
   final int totalAmountKopeks;
   final int platformCommissionKopeks;
   final DateTime? workerCashConfirmedAt;
   final String? cashDisputeReason;
-  final VoidCallback onStatusUpdated;
+  final VoidCallback? onStatusUpdated;
 
   const WorkerCashCollectionCard({
     super.key,
     required this.jobId,
-    required this.workerId,
+    this.workerId,
+    this.jobStatus = 'COMPLETED',
+    this.paymentMethod = 'CASH',
     required this.paymentStatus,
     required this.totalAmountKopeks,
-    required this.platformCommissionKopeks,
+    this.platformCommissionKopeks = 0,
     this.workerCashConfirmedAt,
     this.cashDisputeReason,
-    required this.onStatusUpdated,
+    this.onStatusUpdated,
   });
 
-  Future<void> _confirmCashFlow(BuildContext context, WidgetRef ref) async {
-    final amountStr = formatRubFromKopeks(totalAmountKopeks);
-    final commissionStr = formatRubFromKopeks(platformCommissionKopeks);
+  String _formatRub(int kopeks) {
+    final rub = kopeks / 100;
+    return kopeks % 100 == 0
+        ? '${rub.toStringAsFixed(0)} ₽'
+        : '${rub.toStringAsFixed(2)} ₽';
+  }
+
+  Future<void> _handleConfirmCash(BuildContext context, WidgetRef ref) async {
+    if (ref.read(workerCashMutationProvider)) return;
+
+    final totalStr = _formatRub(totalAmountKopeks);
+    final hasCommission = platformCommissionKopeks > 0;
+    final commStr = _formatRub(platformCommissionKopeks);
 
     final approved = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         title: const Text('Подтвердить получение наличных?'),
         content: Text(
-          'Подтвердите, что вы получили $amountStr наличными от клиента.\n\n'
-          'Комиссия платформы ($commissionStr) будет списана с баланса вашего кошелька.',
+          hasCommission
+              ? 'Подтвердите, что вы уже получили $totalStr наличными от клиента.\n\nКомиссия платформы ($commStr) будет учтена в вашем кошельке, а клиенту придет запрос на финальное подтверждение.'
+              : 'Подтвердите, что вы уже получили $totalStr наличными от клиента. Клиенту придет запрос на финальное подтверждение.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogCtx, false),
             child: const Text('Отмена'),
           ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF059669),
-              foregroundColor: Colors.white,
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF0F172A),
             ),
             onPressed: () => Navigator.pop(dialogCtx, true),
-            child: const Text('Наличные получены'),
+            child: const Text('Да, деньги получены'),
           ),
         ],
       ),
@@ -63,46 +73,27 @@ class WorkerCashCollectionCard extends ConsumerWidget {
     if (approved != true || !context.mounted) return;
 
     try {
-      final res = await ref
+      await ref
           .read(workerCashMutationProvider.notifier)
           .confirmCashReceived(jobId: jobId, workerId: workerId);
 
       if (!context.mounted) return;
-      final isNowBlocked = res.wallet?.isCashBlocked == true;
-      final baseMsg = res.message.trim().endsWith('.')
-          ? res.message.trim()
-          : '${res.message.trim()}.';
-      final blockedWarning = isNowBlocked
-          ? ' Достигнут лимит задолженности — пополните кошелек.'
-          : '';
+      onStatusUpdated?.call();
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('$baseMsg$blockedWarning'),
-          backgroundColor: isNowBlocked
-              ? Colors.deepOrange
-              : const Color(0xFF059669),
-          action: isNowBlocked
-              ? SnackBarAction(
-                  label: 'Кошелек',
-                  textColor: Colors.white,
-                  onPressed: () => context.push(AppRoutes.workerWallet),
-                )
-              : null,
+        const SnackBar(
+          backgroundColor: Color(0xFF059669),
+          content: Text(
+            'Получение наличных зафиксировано. Ожидаем подтверждение клиента.',
+          ),
         ),
-      );
-      onStatusUpdated();
-    } on ApiException catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.message), backgroundColor: Colors.red),
       );
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Ошибка подтверждения: $e'),
-          backgroundColor: Colors.red,
+          backgroundColor: const Color(0xFFDC2626),
+          content: Text(ApiException.fromDioException(e).message),
         ),
       );
     }
@@ -110,174 +101,112 @@ class WorkerCashCollectionCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isSubmitting = ref.watch(workerCashMutationProvider);
-    final normalizedStatus = paymentStatus.toUpperCase();
-    final isConfirmedByCustomer = normalizedStatus == 'CASH_CONFIRMED';
-    final isDisputed = normalizedStatus == 'DISPUTED';
-    final isWorkerConfirmed = workerCashConfirmedAt != null;
+    final normalizedJobStatus = jobStatus.trim().toUpperCase();
+    final payMethod = paymentMethod.trim().toUpperCase();
+    final payStatus = (paymentStatus ?? '').trim().toUpperCase();
 
-    final netKopeks = math.max(0, totalAmountKopeks - platformCommissionKopeks);
-
-    Color borderColor;
-    Color accentColor;
-    IconData headerIcon;
-    String headerTitle;
-
-    if (isDisputed) {
-      borderColor = const Color(0xFFFED7AA);
-      accentColor = Colors.deepOrange;
-      headerIcon = LucideIcons.triangle_alert;
-      headerTitle = 'Спор по оплате наличными';
-    } else if (isConfirmedByCustomer) {
-      borderColor = const Color(0xFFA7F3D0);
-      accentColor = const Color(0xFF059669);
-      headerIcon = LucideIcons.circle_check;
-      headerTitle = 'Наличная оплата подтверждена';
-    } else if (isWorkerConfirmed) {
-      borderColor = const Color(0xFFBAE6FD);
-      accentColor = const Color(0xFF0284C7);
-      headerIcon = LucideIcons.clock;
-      headerTitle = 'Ожидаем подтверждения клиента';
-    } else {
-      borderColor = const Color(0xFFBAE6FD);
-      accentColor = const Color(0xFF0F172A);
-      headerIcon = LucideIcons.banknote;
-      headerTitle = 'Получите оплату наличными';
+    if (payMethod != 'CASH') return const SizedBox.shrink();
+    if (normalizedJobStatus != 'COMPLETED' &&
+        normalizedJobStatus != 'DISPUTED') {
+      return const SizedBox.shrink();
     }
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: borderColor, width: 1.5),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(headerIcon, size: 20, color: accentColor),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  headerTitle,
-                  style: TextStyle(
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w700,
-                    color: accentColor,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
+    final isSubmitting = ref.watch(workerCashMutationProvider);
+    final totalText = _formatRub(totalAmountKopeks);
 
-          // Financial breakdown box
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF8FAFC),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: const Color(0xFFE2E8F0)),
-            ),
-            child: Column(
+    // 1. Fully Paid Cash Receipt
+    if (payStatus == 'CASH_CONFIRMED') {
+      return _BannerCard(
+        icon: LucideIcons.circle_check,
+        accentColor: const Color(0xFF059669),
+        bgColor: const Color(0xFFECFDF5),
+        title: 'Оплата наличными подтверждена',
+        subtitle:
+            'Клиент подтвердил передачу $totalText. Теперь вы можете оставить приватную оценку заказчику.',
+      );
+    }
+
+    // 2. Open Cash Dispute
+    if (payStatus == 'DISPUTED' || normalizedJobStatus == 'DISPUTED') {
+      final hasReason =
+          cashDisputeReason != null && cashDisputeReason!.trim().isNotEmpty;
+      return _BannerCard(
+        icon: LucideIcons.triangle_alert,
+        accentColor: const Color(0xFFD97706),
+        bgColor: const Color(0xFFFFFBEB),
+        title: 'Спор по оплате наличными',
+        subtitle: hasReason ? cashDisputeReason!.trim() : 'Клиент открыл спор по оплате. Администратор Klinciti рассмотрит обращение.',
+      );
+    }
+
+    if (payStatus != 'CASH_DUE') return const SizedBox.shrink();
+
+    // 3. Worker Confirmed -> Waiting for Customer Final Tap
+    if (workerCashConfirmedAt != null) {
+      return Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: const Color(0xFFBAE6FD), width: 1.5),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
               children: [
-                _BreakdownRow(
-                  label: 'К получению от клиента',
-                  value: formatRubFromKopeks(totalAmountKopeks),
-                  valueStyle: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
-                    color: Color(0xFF0F172A),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE0F2FE),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Icon(
+                    LucideIcons.clock,
+                    color: Color(0xFF0284C7),
+                    size: 20,
                   ),
                 ),
-                const SizedBox(height: 6),
-                _BreakdownRow(
-                  label: 'Комиссия сервиса (в кошелек)',
-                  value: platformCommissionKopeks > 0
-                      ? '-${formatRubFromKopeks(platformCommissionKopeks)}'
-                      : formatRubFromKopeks(0),
-                  valueStyle: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                    color: platformCommissionKopeks > 0
-                        ? const Color(0xFFDC2626)
-                        : const Color(0xFF64748B),
-                  ),
-                ),
-                const Divider(height: 16),
-                _BreakdownRow(
-                  label: 'Ваш чистый доход',
-                  value: formatRubFromKopeks(netKopeks),
-                  valueStyle: const TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFF059669),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Ожидаем подтверждение клиента',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 15,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                      Text(
+                        'Вы отметили получение $totalText наличными.',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xFF475569),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
             ),
-          ),
-
-          if (isDisputed &&
-              cashDisputeReason != null &&
-              cashDisputeReason!.trim().isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text(
-              'Причина спора: $cashDisputeReason',
-              style: const TextStyle(
-                fontSize: 13,
-                color: Colors.deepOrange,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ],
-
-          const SizedBox(height: 14),
-
-          if (!isWorkerConfirmed && !isConfirmedByCustomer && !isDisputed) ...[
-            SizedBox(
-              width: double.infinity,
-              height: 50,
-              child: ElevatedButton.icon(
-                onPressed: isSubmitting
-                    ? null
-                    : () => _confirmCashFlow(context, ref),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF059669),
-                  foregroundColor: Colors.white,
-                  elevation: 0,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                ),
-                icon: isSubmitting
-                    ? const SizedBox.shrink()
-                    : const Icon(LucideIcons.check, size: 19),
-                label: isSubmitting
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : Text(
-                        'Наличные получены (${formatRubFromKopeks(totalAmountKopeks)})',
-                        style: const TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-              ),
-            ),
-          ] else ...[
+            const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: OutlinedButton.icon(
-                onPressed: () => context.push(AppRoutes.workerWallet),
+                onPressed: () {
+                  ref
+                      .read(workerCashMutationProvider.notifier)
+                      .refreshJobAndWalletState(
+                        jobId: jobId,
+                        workerId: workerId,
+                      );
+                  onStatusUpdated?.call();
+                },
+                icon: const Icon(LucideIcons.refresh_cw, size: 15),
+                label: const Text('Обновить статус'),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: const Color(0xFF0F172A),
                   side: const BorderSide(color: Color(0xFFCBD5E1)),
@@ -285,42 +214,181 @@ class WorkerCashCollectionCard extends ConsumerWidget {
                     borderRadius: BorderRadius.circular(12),
                   ),
                 ),
-                icon: const Icon(LucideIcons.wallet, size: 16),
-                label: const Text('Открыть кошелек комиссий'),
               ),
             ),
           ],
+        ),
+      );
+    }
+
+    // 4. Customer Selected CASH -> Worker Collects & Taps "Наличные получены"
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFF0EA5E9), width: 1.5),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0EA5E9).withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(
+                  LucideIcons.banknote,
+                  color: Color(0xFF0284C7),
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Клиент выбрал оплату наличными',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 15,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    Text(
+                      'Получите $totalText наличными и подтвердите ниже',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: Color(0xFF475569),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (platformCommissionKopeks > 0) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Комиссия платформы (в кошелек):',
+                    style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+                  ),
+                  Text(
+                    _formatRub(platformCommissionKopeks),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF059669),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              onPressed: isSubmitting
+                  ? null
+                  : () => _handleConfirmCash(context, ref),
+              icon: isSubmitting
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(LucideIcons.check, size: 18),
+              label: Text(
+                'Наличные получены ($totalText)',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 }
 
-class _BreakdownRow extends StatelessWidget {
-  final String label;
-  final String value;
-  final TextStyle valueStyle;
+class _BannerCard extends StatelessWidget {
+  final IconData icon;
+  final Color accentColor;
+  final Color bgColor;
+  final String title;
+  final String subtitle;
 
-  const _BreakdownRow({
-    required this.label,
-    required this.value,
-    required this.valueStyle,
+  const _BannerCard({
+    required this.icon,
+    required this.accentColor,
+    required this.bgColor,
+    required this.title,
+    required this.subtitle,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Flexible(
-          child: Text(
-            label,
-            style: const TextStyle(fontSize: 13, color: Color(0xFF475569)),
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: accentColor.withValues(alpha: 0.3)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, color: accentColor, size: 22),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 14.5,
+                    color: accentColor,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: Color(0xFF475569),
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-        const SizedBox(width: 8),
-        Text(value, style: valueStyle),
-      ],
+        ],
+      ),
     );
   }
 }

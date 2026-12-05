@@ -51,7 +51,7 @@ class WorkerWalletRepository {
     }
   }
 
-  /// GET /api/payments/cards : Fetch worker's linked bank cards
+  /// GET /api/workers/:workerId/wallet/cards : Fetch worker's linked bank cards
   Future<List<WorkerSavedCard>> fetchSavedCards(String workerId) async {
     try {
       final response = await _api.dio.get('/workers/$workerId/wallet/cards');

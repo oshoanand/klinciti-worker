@@ -14,6 +14,8 @@ import '../../../shared/widgets/global_error_widget.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../../chat/data/models/chat_session_model.dart';
 import '../../chat/providers/chat_sessions_provider.dart';
+import '../../reviews/presentation/worker_job_review_section.dart';
+import '../../reviews/providers/review_provider.dart';
 import '../../wallet/presentation/worker_cash_collection_card.dart';
 import '../../wallet/providers/worker_wallet_provider.dart';
 import '../data/job_model.dart';
@@ -65,7 +67,9 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
 
   Future<void> _refreshJobAndWallet(String workerId) async {
     ref.invalidate(jobDetailProvider(widget.jobId));
+    ref.invalidate(jobReviewStatusProvider(widget.jobId));
     ref.invalidate(jobStatsProvider);
+    ref.invalidate(jobsByStatusProvider);
     if (workerId.isNotEmpty) {
       ref.invalidate(workerWalletLedgerProvider(workerId));
     }
@@ -451,6 +455,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }) {
     if (!mounted) return;
     if (success) {
+      ref.invalidate(jobReviewStatusProvider(widget.jobId));
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(successMsg), backgroundColor: Colors.green),
       );
@@ -803,6 +808,15 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                     workerCashConfirmedAt: job.workerCashConfirmedAt,
                     cashDisputeReason: job.cashDisputeReason,
                     onStatusUpdated: () => _refreshJobAndWallet(workerId),
+                  ),
+                  const SizedBox(height: 16),
+                ],
+
+                // 1B. TWO-SIDED REVIEW SUITE (PRIVATE CUSTOMER RATING + PUBLIC REPLY + APPEAL)
+                if (job.status == 'COMPLETED') ...[
+                  WorkerJobReviewSection(
+                    jobId: job.id,
+                    customerName: job.customerName,
                   ),
                   const SizedBox(height: 16),
                 ],

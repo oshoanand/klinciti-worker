@@ -7,6 +7,7 @@ import '../../../core/network/api_client.dart';
 import '../../../core/socket/socket_service.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../../jobs/providers/job_provider.dart';
+import '../../reviews/providers/review_provider.dart';
 import '../data/worker_wallet_models.dart';
 import '../data/worker_wallet_repository.dart';
 
@@ -21,6 +22,19 @@ Map<String, dynamic>? _decodeSocketMap(dynamic raw) {
     } catch (_) {}
   }
   return null;
+}
+
+String _resolveWorkerId(Ref ref, [String? explicitWorkerId]) {
+  final clean = explicitWorkerId?.trim() ?? '';
+  if (clean.isNotEmpty) return clean;
+  try {
+    final user = ref.read(currentUserProvider);
+    return (user?['id'] ?? user?['user_id'] ?? user?['userId'] ?? '')
+        .toString()
+        .trim();
+  } catch (_) {
+    return '';
+  }
 }
 
 /// Fetches the worker's live wallet snapshot and immutable ledger history,
@@ -73,9 +87,17 @@ final workerWalletLedgerProvider = FutureProvider.autoDispose
 
         if (subType.startsWith('COMMISSION_') ||
             subType.startsWith('CASH_MANUAL_') ||
+            subType.contains('WALLET') ||
+            subType.contains('DEBT') ||
             subType == 'CASH_CONFIRMED' ||
             subType == 'ADMIN_CASH_DISPUTE' ||
-            type == 'PAYOUT') {
+            subType == 'WORKER_CASH_BLOCKED' ||
+            subType == 'WORKER_CASH_UNBLOCKED' ||
+            subType == 'WORKER_CASH_WARNING' ||
+            subType == 'ACCOUNT_UNSUSPENDED' ||
+            type == 'PAYOUT' ||
+            type == 'PAYOUT_CONTROL' ||
+            type == 'PAYMENT') {
           ref.invalidateSelf();
         }
       }
@@ -101,9 +123,27 @@ class WorkerCashMutationNotifier extends StateNotifier<bool> {
 
   WorkerCashMutationNotifier(this._ref) : super(false);
 
+  void _invalidateJobWalletAndReviewState({
+    required String jobId,
+    String? workerId,
+  }) {
+    if (!mounted) return;
+
+    final resolvedWorkerId = _resolveWorkerId(_ref, workerId);
+    if (resolvedWorkerId.isNotEmpty) {
+      _ref.invalidate(workerWalletLedgerProvider(resolvedWorkerId));
+    }
+    _ref.invalidate(jobDetailProvider(jobId));
+    _ref.invalidate(jobStatsProvider);
+    _ref.invalidate(jobsByStatusProvider);
+    _ref.invalidate(jobReviewStatusProvider(jobId));
+  }
+
+  /// POST /api/jobs/:jobId/worker-confirm-cash
+  /// `workerId` is optional and defaults to the currently authenticated worker.
   Future<WorkerConfirmCashResult> confirmCashReceived({
     required String jobId,
-    required String workerId,
+    String? workerId,
   }) async {
     if (state) {
       throw StateError('Подтверждение уже выполняется');
@@ -115,16 +155,16 @@ class WorkerCashMutationNotifier extends StateNotifier<bool> {
           .read(workerWalletRepositoryProvider)
           .confirmCashReceived(jobId);
 
-      if (mounted) {
-        _ref.invalidate(workerWalletLedgerProvider(workerId));
-        _ref.invalidate(jobDetailProvider(jobId));
-        _ref.invalidate(jobStatsProvider);
-        _ref.invalidate(jobsByStatusProvider);
-      }
+      _invalidateJobWalletAndReviewState(jobId: jobId, workerId: workerId);
       return result;
     } finally {
       if (mounted) state = false;
     }
+  }
+
+  /// Convenience refresh for pull-to-refresh on JobDetailScreen
+  void refreshJobAndWalletState({required String jobId, String? workerId}) {
+    _invalidateJobWalletAndReviewState(jobId: jobId, workerId: workerId);
   }
 }
 

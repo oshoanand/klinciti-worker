@@ -14,6 +14,7 @@ import '../../features/auth/providers/auth_provider.dart';
 import '../../features/chat/providers/active_chat_provider.dart';
 import '../../features/jobs/providers/job_provider.dart';
 import '../../features/profile/providers/profile_provider.dart';
+import '../../features/reviews/providers/review_provider.dart';
 import '../../features/wallet/providers/worker_wallet_provider.dart';
 import '../network/api_client.dart';
 import '../router/app_router.dart';
@@ -36,12 +37,12 @@ final notificationServiceProvider = Provider<NotificationService>((ref) {
   return service;
 });
 
-class NotificationService {
-  static const String _androidChannelId = 'klinciti_high_priority';
+class NotificationService with WidgetsBindingObserver {
+  static const String _urgentChannelId = 'klinciti_high_priority';
+  static const String _generalChannelId = 'klinciti_general';
   static const Duration _dedupeWindow = Duration(seconds: 60);
 
   static const Set<String> _walletSubTypes = {
-    // Backend src/services/notification.ts subTypes
     'COMMISSION_WARNING',
     'COMMISSION_BLOCKED',
     'COMMISSION_UNBLOCKED',
@@ -49,9 +50,12 @@ class NotificationService {
     'COMMISSION_SETTLED',
     'CASH_MANUAL_BAN',
     'CASH_MANUAL_UNBAN',
-    // Legacy aliases
+    'WALLET_ADJUSTED',
+    'ACCOUNT_UNSUSPENDED',
     'WORKER_WALLET_DEBT_WARNING',
     'WORKER_CASH_BLOCKED',
+    'WORKER_CASH_UNBLOCKED',
+    'WORKER_CASH_WARNING',
     'WORKER_DEBT_SETTLED',
     'WALLET_DEBT_WARNING',
     'WALLET_BLOCKED',
@@ -62,6 +66,13 @@ class NotificationService {
     'WORKER_CASH_COLLECTION_REQUIRED',
     'ADMIN_CASH_DISPUTE',
     'CASH_CONFIRMED',
+  };
+
+  static const Set<String> _reviewSubTypes = {
+    'REVIEW_PROMPT',
+    'NEW_REVIEW_RECEIVED',
+    'REVIEW_ADMIN_REPLY_RECEIVED',
+    'REVIEW_APPEAL_RESOLVED',
   };
 
   static const Set<String> _moderationSubTypes = {
@@ -91,6 +102,7 @@ class NotificationService {
   bool _isInitialized = false;
   bool _isLocalPluginReady = false;
   bool _isDisposed = false;
+  bool _isAppInForeground = true;
   String? _lastRegisteredToken;
   String? _lastRegisteredUserId;
 
@@ -101,8 +113,14 @@ class NotificationService {
     this._ref,
   );
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _isAppInForeground = state == AppLifecycleState.resumed;
+  }
+
   void dispose() {
     _isDisposed = true;
+    WidgetsBinding.instance.removeObserver(this);
     _socketService.stopListening('notification', _handleSocketMessage);
     _tokenRefreshSub?.cancel();
     _onMessageSub?.cancel();
@@ -112,6 +130,12 @@ class NotificationService {
   Future<void> initialize() async {
     if (_isInitialized || _isDisposed) return;
     _isInitialized = true;
+
+    WidgetsBinding.instance.addObserver(this);
+    final currentLifecycle = WidgetsBinding.instance.lifecycleState;
+    _isAppInForeground =
+        currentLifecycle == null ||
+        currentLifecycle == AppLifecycleState.resumed;
 
     await _initLocalNotifications();
     _socketService.listen('notification', _handleSocketMessage);
@@ -201,21 +225,34 @@ class NotificationService {
   Future<void> _initLocalNotifications() async {
     if (_isLocalPluginReady) return;
 
-    const AndroidNotificationChannel channel = AndroidNotificationChannel(
-      _androidChannelId,
-      'Важные уведомления',
-      description: 'Уведомления о новых заказах, выплатах и сообщениях',
-      importance: Importance.max,
-      enableVibration: true,
-      playSound: true,
-    );
-
-    await _localPlugin
+    final androidPlugin = _localPlugin
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
-        >()
-        ?.createNotificationChannel(channel);
+        >();
 
+    await androidPlugin?.createNotificationChannel(
+      const AndroidNotificationChannel(
+        _urgentChannelId,
+        'Важные уведомления',
+        description: 'Уведомления о новых заказах, выплатах и сообщениях',
+        importance: Importance.max,
+        enableVibration: true,
+        playSound: true,
+      ),
+    );
+
+    await androidPlugin?.createNotificationChannel(
+      const AndroidNotificationChannel(
+        _generalChannelId,
+        'Новости и обновления',
+        description: 'Акции, поздравления и общие новости Klinciti',
+        importance: Importance.defaultImportance,
+        enableVibration: false,
+        playSound: true,
+      ),
+    );
+
+    // Switch to '@drawable/ic_stat_klinciti' once the monochrome vector asset is added
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
     const iosInit = DarwinInitializationSettings();
 
@@ -299,17 +336,22 @@ class NotificationService {
   }
 
   Future<void> unsubscribeFromTopics(String? mobile) async {
+    if (kIsWeb) return;
     try {
-      await _fcm.unsubscribeFromTopic('kilinciti_workers_topic');
-      await _fcm.unsubscribeFromTopic('klinciti_workers_topic');
+      final topics = <String>[
+        'kilinciti_workers_topic',
+        'klinciti_workers_topic',
+      ];
 
       final legacyTopic = _buildMobileTopic(mobile);
       if (legacyTopic.isNotEmpty) {
-        await _fcm.unsubscribeFromTopic(legacyTopic);
-        await _fcm.unsubscribeFromTopic(
-          '${legacyTopic}_${kAppContext.toLowerCase()}',
-        );
+        topics.add(legacyTopic);
+        topics.add('${legacyTopic}_${kAppContext.toLowerCase()}');
       }
+
+      await Future.wait(
+        topics.map((t) => _fcm.unsubscribeFromTopic(t).catchError((_) {})),
+      );
     } catch (_) {}
   }
 
@@ -324,7 +366,7 @@ class NotificationService {
   }
 
   // ==============================================================
-  // LIVE RIVERPOD STATE INVALIDATION FOR WALLET, JOBS & MODERATION
+  // LIVE RIVERPOD STATE INVALIDATION FOR WALLET, JOBS, REVIEWS & MODERATION
   // ==============================================================
 
   bool _isWalletEvent(String type, String subType, String rawUrl) {
@@ -367,9 +409,12 @@ class NotificationService {
     final jobId = (data['jobId'] ?? data['orderId'] ?? '').toString().trim();
 
     final isWalletEvent = _isWalletEvent(type, subType, rawUrl);
+    final isReviewEvent = _reviewSubTypes.contains(subType);
     final isCashOrJobEvent =
         _cashJobSubTypes.contains(subType) ||
+        isReviewEvent ||
         type.contains('JOB') ||
+        type == 'PAYMENT' ||
         jobId.isNotEmpty;
 
     if (isWalletEvent || _cashJobSubTypes.contains(subType)) {
@@ -384,10 +429,13 @@ class NotificationService {
       _ref.invalidate(jobsByStatusProvider);
       if (jobId.isNotEmpty) {
         _ref.invalidate(jobDetailProvider(jobId));
+        _ref.invalidate(jobReviewStatusProvider(jobId));
       }
     }
 
-    if (_isModerationEvent(type, subType)) {
+    if (_isModerationEvent(type, subType) ||
+        subType == 'NEW_REVIEW_RECEIVED' ||
+        subType == 'REVIEW_APPEAL_RESOLVED') {
       _ref.invalidate(workerProfileProvider);
     }
   }
@@ -401,10 +449,20 @@ class NotificationService {
     required String title,
     required String body,
     required Map<String, dynamic> payloadData,
+    bool fromSocket = false,
   }) {
     if (_isDisposed || !_isLocalPluginReady) return;
     if (!_ref.read(isAuthenticatedProvider)) return;
     if (!_matchesWorkerContext(payloadData)) return;
+
+    // Keep Riverpod providers synced even when native OS FCM displays the background alert
+    _refreshStateForEvent(payloadData);
+
+    // Prevent white local banner from racing Android/iOS native FCM while backgrounded/locked
+    final isForeground =
+        _isAppInForeground &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    if (fromSocket && !isForeground) return;
 
     final now = DateTime.now();
     _recentNotificationIds.removeWhere(
@@ -413,8 +471,6 @@ class NotificationService {
 
     if (_recentNotificationIds.containsKey(id)) return;
     _recentNotificationIds[id] = now;
-
-    _refreshStateForEvent(payloadData);
 
     final type = payloadData['type']?.toString().trim().toUpperCase() ?? '';
     final sessionId =
@@ -468,27 +524,40 @@ class NotificationService {
       stringifiedPayload = jsonEncode(payloadData);
     } catch (_) {}
 
-    final int notificationIntId = id.hashCode & 0x7FFFFFFF;
+    final isUrgent =
+        (payloadData['urgency']?.toString().trim().toUpperCase() ?? 'URGENT') !=
+        'NORMAL';
+
+    // Matches Android FCM native notify(gcm.n.tag, 0) so identical IDs replace in place
+    final int notificationIntId = (!kIsWeb && Platform.isAndroid)
+        ? 0
+        : (id.hashCode & 0x7FFFFFFF);
 
     _localPlugin.show(
       notificationIntId,
       title,
       body,
-      const NotificationDetails(
+      NotificationDetails(
         android: AndroidNotificationDetails(
-          _androidChannelId,
-          'Важные уведомления',
-          channelDescription:
-              'Уведомления о новых заказах, выплатах и сообщениях',
-          importance: Importance.max,
-          priority: Priority.high,
-          enableVibration: true,
+          isUrgent ? _urgentChannelId : _generalChannelId,
+          isUrgent ? 'Важные уведомления' : 'Новости и обновления',
+          channelDescription: isUrgent
+              ? 'Уведомления о новых заказах, выплатах и сообщениях'
+              : 'Акции, поздравления и общие новости Klinciti',
+          tag: id,
+          color: const Color(0xFF0F172A),
+          importance: isUrgent ? Importance.max : Importance.defaultImportance,
+          priority: isUrgent ? Priority.high : Priority.defaultPriority,
+          enableVibration: isUrgent,
           playSound: true,
         ),
         iOS: DarwinNotificationDetails(
           presentAlert: true,
           presentBadge: true,
-          presentSound: true,
+          presentSound: isUrgent,
+          interruptionLevel: isUrgent
+              ? InterruptionLevel.timeSensitive
+              : InterruptionLevel.active,
         ),
       ),
       payload: stringifiedPayload,
@@ -577,6 +646,7 @@ class NotificationService {
           'notificationId': data['notificationId'],
         if (data['appContext'] != null) 'appContext': data['appContext'],
         if (data['app_context'] != null) 'app_context': data['app_context'],
+        if (data['urgency'] != null) 'urgency': data['urgency'],
         if (data['type'] != null) 'type': data['type'],
         if (data['subType'] != null) 'subType': data['subType'],
         if (data['sessionId'] != null) 'sessionId': data['sessionId'],
@@ -585,7 +655,6 @@ class NotificationService {
         if (data['url'] != null) 'url': data['url'],
       };
 
-      // Merge nested fields without letting null values erase non-null top-level fields
       nestedData.forEach((key, value) {
         if (value != null) {
           mergedPayload[key] = value;
@@ -615,6 +684,7 @@ class NotificationService {
         title: title,
         body: body,
         payloadData: mergedPayload,
+        fromSocket: true,
       );
     } catch (e) {
       log('❌ Worker Socket Payload Parse Error: $e');
@@ -655,19 +725,27 @@ class NotificationService {
     final jobId = (data['jobId'] ?? data['orderId'])?.toString().trim();
     final rawUrl = data['url']?.toString().trim() ?? '';
 
-    // 1. Moderation / KYC Approval or Rejection -> resolve live status cleanly
+    // 1. Review Events -> Jump straight into JobDetailScreen review section
+    if (_reviewSubTypes.contains(subType) &&
+        jobId != null &&
+        jobId.isNotEmpty) {
+      context.push('${AppRoutes.jobDetail}/$jobId');
+      return;
+    }
+
+    // 2. Moderation / KYC Approval or Rejection -> resolve live status cleanly
     if (_isModerationEvent(type, subType)) {
       context.go(AppRoutes.workerResolve);
       return;
     }
 
-    // 2. Wallet Due / Cash Blocked / Debt Settled / Manual Cash Ban
+    // 3. Wallet Due / Cash Blocked / Debt Settled / Manual Cash Ban
     if (_isWalletEvent(type, subType, rawUrl)) {
       context.push(AppRoutes.workerWallet);
       return;
     }
 
-    // 3. Payout & Card Linking Notifications
+    // 4. Payout & Card Linking Notifications
     if (type == 'CARD_LINKED') {
       context.push(AppRoutes.paymentMethods);
       return;
@@ -677,7 +755,7 @@ class NotificationService {
       return;
     }
 
-    // 4. Direct Chat Room Navigation
+    // 5. Direct Chat Room Navigation
     if (sessionId != null && sessionId.isNotEmpty) {
       final uri = Uri(
         path: '${AppRoutes.chatDetail}/$sessionId',
@@ -689,13 +767,13 @@ class NotificationService {
       return;
     }
 
-    // 5. Direct Job Detail Navigation
+    // 6. Direct Job Detail Navigation
     if (jobId != null && jobId.isNotEmpty) {
       context.push('${AppRoutes.jobDetail}/$jobId');
       return;
     }
 
-    // 6. Parse backend `url` field safely via Uri (never push shell-branch routes)
+    // 7. Parse backend `url` field safely via Uri (never push shell-branch routes)
     if (rawUrl.isNotEmpty) {
       final parsedUri = Uri.tryParse(rawUrl);
       final path = parsedUri?.path ?? rawUrl;
@@ -757,7 +835,7 @@ class NotificationService {
       }
     }
 
-    // 7. Fallback by Notification Type (use context.go for shell routes)
+    // 8. Fallback by Notification Type (use context.go for shell routes)
     if (type.contains('CHAT')) {
       context.go(AppRoutes.chatList);
     } else if (type.contains('JOB')) {
