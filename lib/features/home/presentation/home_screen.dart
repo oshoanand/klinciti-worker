@@ -53,8 +53,8 @@ class HomeScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final bool isAuth = ref.watch(isAuthenticatedProvider);
     final user = ref.watch(currentUserProvider);
+    final bool isAuth = ref.watch(isAuthenticatedProvider) && user != null;
     final workerId = _extractWorkerId(user);
     final wallet = (isAuth && workerId.isNotEmpty)
         ? ref.watch(workerWalletLedgerProvider(workerId)).valueOrNull?.wallet
@@ -82,24 +82,11 @@ class HomeScreen extends ConsumerWidget {
                 backgroundColor: const Color(0xFF0F172A),
                 surfaceTintColor: const Color(0xFF0F172A),
                 automaticallyImplyLeading: false,
-                title: Row(
+                title: const Row(
                   children: [
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        LucideIcons.briefcase,
-                        color: Colors.white,
-                        size: 18,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    const Flexible(
+                    Flexible(
                       child: Text(
-                        'Klinciti Партнер',
+                        'Klinciti Партнёр',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -115,7 +102,7 @@ class HomeScreen extends ConsumerWidget {
                 actions: [
                   if (isAuth && workerId.isNotEmpty)
                     IconButton(
-                      tooltip: 'Кошелек и комиссии',
+                      tooltip: 'Кошелёк и комиссии',
                       icon: Stack(
                         clipBehavior: Clip.none,
                         children: [
@@ -251,8 +238,11 @@ class HomeScreen extends ConsumerWidget {
     WorkerWalletSnapshot? wallet,
   ) {
     final rawName =
-        user?['first_name']?.toString() ?? user?['name']?.toString() ?? '';
-    final firstName = rawName.trim().split(' ').first;
+        user?['first_name']?.toString() ??
+        user?['firstName']?.toString() ??
+        user?['name']?.toString() ??
+        '';
+    final firstName = rawName.trim().split(RegExp(r'\s+')).first;
     final isCashBlocked = wallet?.isCashBlocked == true;
     final hasDebt = wallet?.hasDebt == true;
 
@@ -341,8 +331,10 @@ class HomeScreen extends ConsumerWidget {
                     ),
                   ),
                 Text(
-                  isAuth && firstName.isNotEmpty
-                      ? 'Здравствуйте,\n$firstName!'
+                  isAuth
+                      ? (firstName.isNotEmpty
+                            ? 'Здравствуйте,\n$firstName!'
+                            : 'Здравствуйте,\nпартнёр!')
                       : 'Зарабатывайте на\nсвоих услугах',
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
@@ -357,8 +349,8 @@ class HomeScreen extends ConsumerWidget {
                 const SizedBox(height: 10),
                 Text(
                   isAuth
-                      ? 'Проверяйте назначенные заявки, согласовывайте бюджет с клиентом и отправляйте фотоотчеты.'
-                      : 'Присоединяйтесь к платформе Klinciti, выполняйте заказы в своем городе и получайте стабильный доход.',
+                      ? 'Проверяйте назначенные заявки, согласовывайте бюджет с клиентом и отправляйте фотоотчёты.'
+                      : 'Присоединяйтесь к платформе Klinciti, выполняйте заказы в своём городе и получайте стабильный доход.',
                   style: TextStyle(
                     fontSize: 14.5,
                     color: Colors.white.withValues(alpha: 0.8),
@@ -374,7 +366,7 @@ class HomeScreen extends ConsumerWidget {
                       onPressed: () => context.push(AppRoutes.login),
                       icon: const Icon(LucideIcons.log_in, size: 18),
                       label: const Text(
-                        'Войти или стать партнером',
+                        'Войти или стать партнёром',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -545,7 +537,7 @@ class HomeScreen extends ConsumerWidget {
             children: [
               _QuickActionTile(
                 icon: LucideIcons.wallet,
-                title: 'Кошелек',
+                title: 'Кошелёк',
                 subtitle: walletSubtitle,
                 color: walletColor,
                 onTap: () => context.push(AppRoutes.workerWallet),
@@ -686,7 +678,7 @@ class HomeScreen extends ConsumerWidget {
                     ),
                     onPressed: () => context.push(AppRoutes.workerWallet),
                     child: Text(
-                      hasDebt ? 'Оплатить' : 'Кошелек',
+                      hasDebt ? 'Оплатить' : 'Кошелёк',
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                   ),
@@ -883,14 +875,14 @@ class HomeScreen extends ConsumerWidget {
                 Divider(height: 24, color: Color(0xFFF1F5F9)),
                 _WorkflowStepTile(
                   number: '3',
-                  title: 'Фотоотчет о выполнении',
+                  title: 'Фотоотчёт о выполнении',
                   description: 'После завершения работы прикрепите фотографии результата в карточке заказа.',
                 ),
                 Divider(height: 24, color: Color(0xFFF1F5F9)),
                 _WorkflowStepTile(
                   number: '4',
                   title: 'Оплата картой или наличными',
-                  description: 'При оплате картой вознаграждение перечисляется по реквизитам. При оплате наличными подтвердите получение в заказе — комиссия учтется в кошельке.',
+                  description: 'При оплате картой вознаграждение перечисляется по реквизитам. При оплате наличными подтвердите получение в заказе — комиссия учтётся в кошельке.',
                 ),
               ],
             ),

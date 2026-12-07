@@ -9,6 +9,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:overlay_support/overlay_support.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // Core Imports
 import 'core/network/api_client.dart';
@@ -21,6 +22,7 @@ import 'shared/widgets/global_network_wrapper.dart';
 
 // Feature Imports
 import 'features/auth/providers/auth_provider.dart';
+import 'features/onboarding/onboarding_screen.dart';
 import 'firebase_options.dart';
 
 Future<void> main() async {
@@ -61,7 +63,20 @@ Future<void> main() async {
     unawaited(container.read(authControllerProvider).clearSession());
   };
 
-  // 5. Pre-load local Auth State safely (bounded so corrupt keystore never hangs splash)
+  // 5. Pre-load first-launch onboarding flag synchronously into Riverpod
+  // so GoRouter opens directly on OnboardingScreen with zero frame flash
+  try {
+    final prefs = await SharedPreferences.getInstance().timeout(
+      const Duration(seconds: 3),
+    );
+    container.read(hasSeenOnboardingProvider.notifier).state =
+        prefs.getBool(kHasSeenOnboardingKey) ?? false;
+  } catch (e) {
+    log('⚠️ SharedPreferences onboarding read error: $e');
+    container.read(hasSeenOnboardingProvider.notifier).state = true;
+  }
+
+  // 6. Pre-load local Auth State safely (bounded so corrupt keystore never hangs splash)
   try {
     await container
         .read(authControllerProvider)
@@ -71,7 +86,7 @@ Future<void> main() async {
     log('⚠️ checkInitialAuth error: $e');
   }
 
-  // 6. Render first frame immediately so OS notification permission dialogs never stall splash
+  // 7. Render first frame immediately so OS notification permission dialogs never stall splash
   runApp(
     UncontrolledProviderScope(
       container: container,
@@ -79,7 +94,7 @@ Future<void> main() async {
     ),
   );
 
-  // 7. Initialize notification channels, OS permission prompt, and cold-start tap routing
+  // 8. Initialize notification channels, OS permission prompt, and cold-start tap routing
   // right after the first frame is painted
   WidgetsBinding.instance.addPostFrameCallback((_) {
     unawaited(

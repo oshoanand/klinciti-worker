@@ -1032,41 +1032,41 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                       Color(0xFF132A2E),
                     ],
                   ),
-                  borderRadius: BorderRadius.vertical(
-                    bottom: Radius.circular(32),
-                  ),
+                  // borderRadius: BorderRadius.vertical(
+                  //   bottom: Radius.circular(32),
+                  // ),
                 ),
               ),
 
               // Subtle ambient glow accents on banner
-              Positioned(
-                top: -50,
-                right: -40,
-                child: IgnorePointer(
-                  child: Container(
-                    width: 190,
-                    height: 190,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: _brandCiti.withValues(alpha: 0.1),
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                top: 90,
-                left: -60,
-                child: IgnorePointer(
-                  child: Container(
-                    width: 160,
-                    height: 160,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: _brandKlin.withValues(alpha: 0.08),
-                    ),
-                  ),
-                ),
-              ),
+              // Positioned(
+              //   top: -50,
+              //   right: -40,
+              //   child: IgnorePointer(
+              //     child: Container(
+              //       width: 190,
+              //       height: 190,
+              //       decoration: BoxDecoration(
+              //         shape: BoxShape.circle,
+              //         color: _brandCiti.withValues(alpha: 0.1),
+              //       ),
+              //     ),
+              //   ),
+              // ),
+              // Positioned(
+              //   top: 90,
+              //   left: -60,
+              //   child: IgnorePointer(
+              //     child: Container(
+              //       width: 160,
+              //       height: 160,
+              //       decoration: BoxDecoration(
+              //         shape: BoxShape.circle,
+              //         color: _brandKlin.withValues(alpha: 0.08),
+              //       ),
+              //     ),
+              //   ),
+              // ),
 
               // Foreground Scrollable Content
               SafeArea(
@@ -1112,10 +1112,6 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                             )
                           else
                             const SizedBox(width: 44),
-                          const Spacer(),
-                          _buildBrandWordmark(),
-                          const Spacer(),
-                          const SizedBox(width: 44),
                         ],
                       ),
                     ),
@@ -1132,29 +1128,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 // Hero Icon + Dynamic Title & Subtitle
-                                Center(
-                                  child: Container(
-                                    width: 58,
-                                    height: 58,
-                                    decoration: BoxDecoration(
-                                      color: Colors.white.withValues(
-                                        alpha: 0.1,
-                                      ),
-                                      borderRadius: BorderRadius.circular(18),
-                                      border: Border.all(
-                                        color: Colors.white.withValues(
-                                          alpha: 0.18,
-                                        ),
-                                      ),
-                                    ),
-                                    child: Icon(
-                                      _getHeaderIcon(),
-                                      color: Colors.white,
-                                      size: 26,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 14),
+
                                 Text(
                                   _getAppBarTitle(),
                                   textAlign: TextAlign.center,

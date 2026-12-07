@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -97,13 +95,17 @@ String? _sanitizeFromRedirect(String? rawFrom) {
   return parsed.hasQuery ? '$path?${parsed.query}' : path;
 }
 
-/// Notifies GoRouter to re-evaluate `redirect` when auth or worker moderation
-/// status changes without destroying the GoRouter navigation stack.
+/// Notifies GoRouter to re-evaluate `redirect` when onboarding, auth, or worker
+/// moderation status changes without destroying the GoRouter navigation stack.
 class _RouterRefreshNotifier extends ChangeNotifier {
   final List<ProviderSubscription<dynamic>> _subscriptions = [];
 
   _RouterRefreshNotifier(Ref ref) {
     _subscriptions.addAll([
+      ref.listen<bool?>(
+        hasSeenOnboardingProvider,
+        (_, __) => notifyListeners(),
+      ),
       ref.listen<bool>(isAuthenticatedProvider, (_, __) => notifyListeners()),
       ref.listen<String>(
         workerModerationStatusProvider,
@@ -144,7 +146,7 @@ String? _evaluateRedirect(
   final location = state.matchedLocation;
   final fullUri = state.uri.toString();
 
-  // 1. Show intro onboarding on first launch
+  // 1. Show intro onboarding on very first launch
   if (!hasSeenOnboarding && location != AppRoutes.onboarding) {
     return AppRoutes.onboarding;
   }
@@ -211,38 +213,47 @@ String? _evaluateRedirect(
 final routerProvider = Provider<GoRouter>((ref) {
   final refreshNotifier = _RouterRefreshNotifier(ref);
 
-  // Cache the SharedPreferences singleton once so every subsequent redirect
-  // runs synchronously and immediately reflects `setBool` from OnboardingScreen.
-  SharedPreferences? cachedPrefs;
-  Future<SharedPreferences?>? inFlightPrefs;
+  Future<bool>? inFlightOnboardingRead;
 
-  Future<SharedPreferences?> loadPrefsOnce() {
-    return inFlightPrefs ??= SharedPreferences.getInstance()
-        .then<SharedPreferences?>((prefs) {
-          cachedPrefs = prefs;
-          return prefs;
+  Future<bool> resolveHasSeenOnboarding() {
+    final cached = ref.read(hasSeenOnboardingProvider);
+    if (cached != null) return Future<bool>.value(cached);
+
+    return inFlightOnboardingRead ??= SharedPreferences.getInstance()
+        .then<bool>((prefs) {
+          // First launch has no key yet -> strictly false (must show OnboardingScreen)
+          final seen = prefs.getBool(kHasSeenOnboardingKey) ?? false;
+          ref.read(hasSeenOnboardingProvider.notifier).state = seen;
+          return seen;
         })
         .catchError((Object _) {
-          inFlightPrefs = null;
-          return null;
+          // Only fall back to true if SharedPreferences itself failed to open
+          ref.read(hasSeenOnboardingProvider.notifier).state = true;
+          return true;
+        })
+        .whenComplete(() {
+          inFlightOnboardingRead = null;
         });
   }
 
+  final initialSeen = ref.read(hasSeenOnboardingProvider);
+
   final router = GoRouter(
     navigatorKey: rootNavigatorKey,
-    initialLocation: AppRoutes.home,
+    initialLocation: initialSeen == false
+        ? AppRoutes.onboarding
+        : AppRoutes.home,
     refreshListenable: refreshNotifier,
 
     redirect: (context, state) {
-      if (cachedPrefs != null) {
-        final hasSeen = cachedPrefs!.getBool('has_seen_onboarding') ?? false;
-        return _evaluateRedirect(ref, state, hasSeen);
+      final cachedSeen = ref.read(hasSeenOnboardingProvider);
+      if (cachedSeen != null) {
+        return _evaluateRedirect(ref, state, cachedSeen);
       }
 
-      return loadPrefsOnce().then((prefs) {
-        final hasSeen = prefs?.getBool('has_seen_onboarding') ?? true;
-        return _evaluateRedirect(ref, state, hasSeen);
-      });
+      return resolveHasSeenOnboarding().then(
+        (hasSeen) => _evaluateRedirect(ref, state, hasSeen),
+      );
     },
 
     errorBuilder: (context, state) => _WorkerRouteNotFoundScreen(

@@ -60,10 +60,12 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
     final branchCount = widget.navigationShell.route.branches.length;
     if (index < 0 || index >= branchCount) return;
 
-    // TAB 1 & 2: RESTRICTED TABS (Orders & Chat) REQUIRE AUTHENTICATION
+    // TAB 1 & 2: RESTRICTED TABS (Orders & Chat) REQUIRE A VALID SESSION
     if (index == 1 || index == 2) {
-      final bool isAuth = ref.read(isAuthenticatedProvider);
-      if (!isAuth) {
+      final bool hasValidSession =
+          ref.read(isAuthenticatedProvider) &&
+          ref.read(currentUserProvider) != null;
+      if (!hasValidSession) {
         final targetRoute = index == 1
             ? AppRoutes.jobDashboard
             : AppRoutes.chatList;
@@ -82,10 +84,12 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
   @override
   Widget build(BuildContext context) {
     final currentIndex = widget.navigationShell.currentIndex;
-    final isAuth = ref.watch(isAuthenticatedProvider);
+    final bool hasValidSession =
+        ref.watch(isAuthenticatedProvider) &&
+        ref.watch(currentUserProvider) != null;
 
     // Watches only the aggregated unread integer to avoid rebuilds on typing/presence events
-    final int totalUnreadCount = isAuth
+    final int totalUnreadCount = hasValidSession
         ? ref.watch(totalUnreadChatCountProvider)
         : 0;
 

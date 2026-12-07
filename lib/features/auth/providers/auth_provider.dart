@@ -10,6 +10,7 @@ import 'package:go_router/go_router.dart';
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
 import '../../../core/notifications/notification_service.dart';
+import '../../../core/router/app_router.dart';
 import '../../../core/router/route_names.dart';
 import '../../../core/socket/socket_service.dart';
 import '../../chat/providers/active_chat_provider.dart';
@@ -391,12 +392,15 @@ class AuthController {
     if (_isLoggingOut) return;
     _isLoggingOut = true;
 
+    // Capture the GoRouter instance before any async gap or drawer/screen unmount
+    final GoRouter? router = context.mounted ? GoRouter.maybeOf(context) : null;
+
     try {
       final currentUser = _ref.read(currentUserProvider);
       final notifService = _ref.read(notificationServiceProvider);
       final mobile = currentUser?['mobile']?.toString();
 
-      // Always unregister FCM token (while JWT is still valid) & unsubscribe topics
+      // Unregister FCM token (while JWT is still valid) & unsubscribe topics
       // even for email-only workers, bounded so offline logout stays instant.
       await Future.wait<void>([
         notifService.unregisterTokenOnLogout(),
@@ -408,8 +412,13 @@ class AuthController {
       await clearSession();
       _isLoggingOut = false;
 
-      if (context.mounted) {
-        context.go(AppRoutes.login);
+      if (router != null) {
+        router.go(AppRoutes.home);
+      } else {
+        final rootCtx = rootNavigatorKey.currentContext;
+        if (rootCtx != null && rootCtx.mounted) {
+          rootCtx.go(AppRoutes.home);
+        }
       }
     }
   }
