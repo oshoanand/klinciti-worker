@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#0F172A</color>
-     <color name="notification_accent">#FF0000</color>
+    <color name="notification_accent">#0F172A</color>
+    <color name="klinciti_notification_accent">#0F172A</color>
 </resources>

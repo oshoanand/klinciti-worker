@@ -16,6 +16,7 @@ import 'core/notifications/notification_service.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
 import 'core/utils/date_formatter.dart';
+import 'core/utils/device_metadata.dart';
 import 'shared/widgets/global_network_wrapper.dart';
 
 // Feature Imports
@@ -26,17 +27,20 @@ Future<void> main() async {
   // 1. Ensure Flutter bindings are initialized before calling native plugins
   WidgetsFlutterBinding.ensureInitialized();
 
+  // Pre-warm device headers in parallel with Firebase & locale init (non-blocking)
+  unawaited(DeviceMetadata.getHeaders());
+
   // Lock orientation to portrait for consistent mobile layout
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
     DeviceOrientation.portraitDown,
   ]);
 
-  // 2. Initialize Firebase & single Background FCM Handler safely
+  // 2. Initialize Firebase & single Background FCM Handler safely (bounded timeout)
   try {
     await Firebase.initializeApp(
       options: DefaultFirebaseOptions.currentPlatform,
-    );
+    ).timeout(const Duration(seconds: 8));
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
   } catch (e) {
     log('⚠️ Firebase initialization error: $e');
@@ -57,29 +61,35 @@ Future<void> main() async {
     unawaited(container.read(authControllerProvider).clearSession());
   };
 
-  // 5. Initialize Push Notifications channels & persistent Socket listeners FIRST
-  // so checkInitialAuth() connects into ready handlers
+  // 5. Pre-load local Auth State safely (bounded so corrupt keystore never hangs splash)
   try {
-    final notificationService = container.read(notificationServiceProvider);
-    await notificationService.initialize();
-  } catch (e) {
-    log('⚠️ NotificationService initialization error: $e');
-  }
-
-  // 6. Pre-load Auth State safely (prevents splash hang if storage/API throws)
-  try {
-    await container.read(authControllerProvider).checkInitialAuth();
+    await container
+        .read(authControllerProvider)
+        .checkInitialAuth()
+        .timeout(const Duration(seconds: 5));
   } catch (e) {
     log('⚠️ checkInitialAuth error: $e');
   }
 
-  // 7. Run the App wrapped in OverlaySupport.global for in-app banners
+  // 6. Render first frame immediately so OS notification permission dialogs never stall splash
   runApp(
     UncontrolledProviderScope(
       container: container,
       child: const OverlaySupport.global(child: KlincitiWorkerApp()),
     ),
   );
+
+  // 7. Initialize notification channels, OS permission prompt, and cold-start tap routing
+  // right after the first frame is painted
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(
+      container.read(notificationServiceProvider).initialize().catchError((
+        Object e,
+      ) {
+        log('⚠️ NotificationService initialization error: $e');
+      }),
+    );
+  });
 }
 
 class KlincitiWorkerApp extends ConsumerWidget {
@@ -90,7 +100,7 @@ class KlincitiWorkerApp extends ConsumerWidget {
     final router = ref.watch(routerProvider);
 
     return MaterialApp.router(
-      title: 'Klinciti Партнер',
+      title: 'Klinciti Партнёр',
       debugShowCheckedModeBanner: false,
 
       // Wraps the entire app to show "No Internet" banners globally

@@ -77,7 +77,10 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
     super.dispose();
   }
 
+  bool get _anyUploading => _uploadingState.values.any((v) => v);
+
   void _syncStep3Draft() {
+    if (!ref.read(isAuthenticatedProvider)) return;
     ref
         .read(registrationProvider.notifier)
         .updateStep3(
@@ -87,7 +90,14 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
         );
   }
 
+  void _handleBackToStep2() {
+    if (_isSubmitting || _anyUploading) return;
+    _syncStep3Draft();
+    context.go(AppRoutes.workerStep2);
+  }
+
   Future<void> _pickDateOfBirth() async {
+    if (_isSubmitting) return;
     final now = DateTime.now();
     final maxDate = DateTime(now.year - 18, now.month, now.day);
     final initialDate =
@@ -113,6 +123,8 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
   }
 
   Future<void> _showImageSourceSheet(String docType, String title) async {
+    if (_isSubmitting || (_uploadingState[docType] ?? false)) return;
+
     final ImageSource? source = await showModalBottomSheet<ImageSource>(
       context: context,
       backgroundColor: Colors.white,
@@ -209,7 +221,9 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
     try {
       final XFile? pickedFile = await _picker.pickImage(
         source: source,
-        imageQuality: 80,
+        maxWidth: 1920,
+        maxHeight: 1920,
+        imageQuality: 85,
         preferredCameraDevice: docType == 'selfie'
             ? CameraDevice.front
             : CameraDevice.rear,
@@ -239,16 +253,21 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       if (mounted) {
         setState(() => _localFiles[docType] = previousLocalFile);
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.message), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text(e.message),
+            backgroundColor: const Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
+          ),
         );
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         setState(() => _localFiles[docType] = previousLocalFile);
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Не удалось загрузить фото: $e'),
-            backgroundColor: Colors.red,
+          const SnackBar(
+            content: Text('Не удалось загрузить фото. Попробуйте ещё раз.'),
+            backgroundColor: Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -305,8 +324,7 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
   }
 
   Future<void> _submit() async {
-    final anyUploading = _uploadingState.values.any((v) => v);
-    if (_isSubmitting || anyUploading) return;
+    if (_isSubmitting || _anyUploading) return;
     FocusScope.of(context).unfocus();
 
     if (!_formKey.currentState!.validate()) return;
@@ -339,7 +357,9 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       final isoDob =
           '${_selectedDob!.year}-${_selectedDob!.month.toString().padLeft(2, '0')}-${_selectedDob!.day.toString().padLeft(2, '0')}';
 
-      final cleanPassport = _passportController.text.replaceAll(' ', '').trim();
+      final cleanPassport = _passportController.text
+          .replaceAll(RegExp(r'[\s-]'), '')
+          .trim();
 
       final payload = <String, dynamic>{
         'dateOfBirth': isoDob,
@@ -353,6 +373,7 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       };
 
       await ref.read(registrationApiProvider).submitStep3(payload);
+      if (!mounted) return;
 
       await ref.read(authControllerProvider).updateCurrentUser({
         'onboardingStep': 4,
@@ -365,9 +386,12 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       if (mounted) {
         setState(() => _errorMessage = e.message);
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
-        setState(() => _errorMessage = 'Ошибка сохранения данных: $e');
+        setState(
+          () => _errorMessage =
+              'Не удалось сохранить документы. Попробуйте позже.',
+        );
       }
     } finally {
       if (mounted) {
@@ -401,7 +425,9 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
-        onTap: isUploading ? null : () => _showImageSourceSheet(docType, title),
+        onTap: (isUploading || _isSubmitting)
+            ? null
+            : () => _showImageSourceSheet(docType, title),
         child: Padding(
           padding: const EdgeInsets.all(12),
           child: Row(
@@ -536,206 +562,218 @@ class _Step3ScreenState extends ConsumerState<Step3Screen> {
 
   @override
   Widget build(BuildContext context) {
-    final bool anyUploading = _uploadingState.values.any((v) => v);
+    final bool anyUploading = _anyUploading;
 
-    return Scaffold(
-      backgroundColor: const Color(0xFFF8FAFC),
-      appBar: AppBar(
-        backgroundColor: Colors.white,
-        surfaceTintColor: Colors.white,
-        elevation: 0,
-        title: const Text(
-          'Документы (Шаг 3/4)',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontWeight: FontWeight.bold,
-            fontSize: 18,
-            color: Color(0xFF0F172A),
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _handleBackToStep2();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: const Color(0xFFF8FAFC),
+        appBar: AppBar(
+          backgroundColor: Colors.white,
+          surfaceTintColor: Colors.white,
+          elevation: 0,
+          title: const Text(
+            'Документы (Шаг 3/4)',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              fontSize: 18,
+              color: Color(0xFF0F172A),
+            ),
+          ),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back, color: Color(0xFF0F172A)),
+            tooltip: 'Назад к шагу 2',
+            onPressed: (_isSubmitting || anyUploading)
+                ? null
+                : _handleBackToStep2,
           ),
         ),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back, color: Color(0xFF0F172A)),
-          tooltip: 'Назад к шагу 2',
-          onPressed: (_isSubmitting || anyUploading)
-              ? null
-              : () {
-                  _syncStep3Draft();
-                  context.go(AppRoutes.workerStep2);
-                },
-        ),
-      ),
-      body: SafeArea(
-        child: Form(
-          key: _formKey,
-          child: ListView(
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
-            children: [
-              const Text(
-                'Паспортные данные',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF0F172A),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Данные надежно защищены и используются только для модерации анкеты.',
-                style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
-              ),
-              const SizedBox(height: 16),
-
-              TextFormField(
-                controller: _dobDisplayController,
-                readOnly: true,
-                onTap: _pickDateOfBirth,
-                decoration: InputDecoration(
-                  labelText: 'Дата рождения *',
-                  hintText: 'ДД.ММ.ГГГГ',
-                  errorMaxLines: 2,
-                  prefixIcon: const Icon(Icons.calendar_today_outlined),
-                  filled: true,
-                  fillColor: Colors.white,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
+        body: SafeArea(
+          child: Form(
+            key: _formKey,
+            child: ListView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+              children: [
+                const Text(
+                  'Паспортные данные',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF0F172A),
                   ),
                 ),
-                validator: (v) =>
-                    v == null || v.isEmpty ? 'Укажите дату рождения' : null,
-              ),
-              const SizedBox(height: 16),
-
-              TextFormField(
-                controller: _passportController,
-                keyboardType: TextInputType.text,
-                textCapitalization: TextCapitalization.characters,
-                onChanged: (_) => _syncStep3Draft(),
-                inputFormatters: [
-                  FilteringTextInputFormatter.allow(
-                    RegExp(r'[0-9A-Za-zА-Яа-я\s-]'),
-                  ),
-                  LengthLimitingTextInputFormatter(20),
-                ],
-                decoration: InputDecoration(
-                  labelText: 'Серия и номер паспорта *',
-                  hintText: 'Например: 4510 123456',
-                  errorMaxLines: 2,
-                  prefixIcon: const Icon(Icons.badge_outlined),
-                  filled: true,
-                  fillColor: Colors.white,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
+                const SizedBox(height: 6),
+                Text(
+                  'Данные надёжно защищены и используются только для модерации анкеты.',
+                  style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
                 ),
-                validator: (v) {
-                  if (v == null || v.trim().isEmpty) {
-                    return 'Введите серию и номер паспорта';
-                  }
-                  if (v.replaceAll(' ', '').length < 6) {
-                    return 'Слишком короткий номер документа';
-                  }
-                  return null;
-                },
-              ),
+                const SizedBox(height: 16),
 
-              const SizedBox(height: 28),
-              const Text(
-                'Фотографии документов',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF0F172A),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Сделайте четкие снимки при хорошем освещении без бликов и обрезанных краев.',
-                style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
-              ),
-              const SizedBox(height: 16),
-
-              _buildDocumentCard(
-                docType: 'id_front',
-                title: 'Паспорт (разворот с фото)',
-                subtitle: 'Главная страница документа',
-                defaultIcon: Icons.credit_card_outlined,
-                isRequired: true,
-              ),
-              _buildDocumentCard(
-                docType: 'id_back',
-                title: 'Паспорт (прописка / оборот)',
-                subtitle: 'Страница с регистрацией (если есть)',
-                defaultIcon: Icons.assignment_outlined,
-                isRequired: false,
-              ),
-              _buildDocumentCard(
-                docType: 'selfie',
-                title: 'Селфи с паспортом',
-                subtitle: 'Держите открытый паспорт рядом с лицом',
-                defaultIcon: Icons.face_retouching_natural_outlined,
-                isRequired: true,
-              ),
-              _buildDocumentCard(
-                docType: 'drivers_license',
-                title: 'Водительское удостоверение',
-                subtitle: 'Для курьеров на авто и грузоперевозок',
-                defaultIcon: Icons.directions_car_filled_outlined,
-                isRequired: false,
-              ),
-
-              if (_errorMessage != null) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.red.shade50,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    _errorMessage!,
-                    style: TextStyle(color: Colors.red.shade800, fontSize: 13),
-                  ),
-                ),
-              ],
-
-              const SizedBox(height: 24),
-              SizedBox(
-                height: 54,
-                child: ElevatedButton(
-                  onPressed: (_isSubmitting || anyUploading) ? null : _submit,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF0F172A),
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
+                TextFormField(
+                  controller: _dobDisplayController,
+                  readOnly: true,
+                  onTap: _pickDateOfBirth,
+                  decoration: InputDecoration(
+                    labelText: 'Дата рождения *',
+                    hintText: 'ДД.ММ.ГГГГ',
+                    errorMaxLines: 2,
+                    prefixIcon: const Icon(Icons.calendar_today_outlined),
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
                     ),
                   ),
-                  child: _isSubmitting
-                      ? const SizedBox(
-                          height: 20,
-                          width: 20,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ),
-                        )
-                      : Text(
-                          anyUploading
-                              ? 'Дождитесь загрузки фото...'
-                              : 'Продолжить (Шаг 4/4)',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
+                  validator: (v) =>
+                      v == null || v.isEmpty ? 'Укажите дату рождения' : null,
                 ),
-              ),
-              const SizedBox(height: 24),
-            ],
+                const SizedBox(height: 16),
+
+                TextFormField(
+                  controller: _passportController,
+                  enabled: !_isSubmitting,
+                  keyboardType: TextInputType.text,
+                  textCapitalization: TextCapitalization.characters,
+                  onChanged: (_) => _syncStep3Draft(),
+                  inputFormatters: [
+                    FilteringTextInputFormatter.allow(
+                      RegExp(r'[0-9A-Za-zА-Яа-я\s-]'),
+                    ),
+                    LengthLimitingTextInputFormatter(20),
+                  ],
+                  decoration: InputDecoration(
+                    labelText: 'Серия и номер паспорта *',
+                    hintText: 'Например: 4510 123456',
+                    errorMaxLines: 2,
+                    prefixIcon: const Icon(Icons.badge_outlined),
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  validator: (v) {
+                    final cleaned = (v ?? '')
+                        .replaceAll(RegExp(r'[\s-]'), '')
+                        .trim();
+                    if (cleaned.isEmpty) {
+                      return 'Введите серию и номер паспорта';
+                    }
+                    if (cleaned.length < 6) {
+                      return 'Слишком короткий номер документа';
+                    }
+                    return null;
+                  },
+                ),
+
+                const SizedBox(height: 28),
+                const Text(
+                  'Фотографии документов',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Сделайте чёткие снимки при хорошем освещении без бликов и обрезанных краёв.',
+                  style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
+                ),
+                const SizedBox(height: 16),
+
+                _buildDocumentCard(
+                  docType: 'id_front',
+                  title: 'Паспорт (разворот с фото)',
+                  subtitle: 'Главная страница документа',
+                  defaultIcon: Icons.credit_card_outlined,
+                  isRequired: true,
+                ),
+                _buildDocumentCard(
+                  docType: 'id_back',
+                  title: 'Паспорт (прописка / оборот)',
+                  subtitle: 'Страница с регистрацией (если есть)',
+                  defaultIcon: Icons.assignment_outlined,
+                  isRequired: false,
+                ),
+                _buildDocumentCard(
+                  docType: 'selfie',
+                  title: 'Селфи с паспортом',
+                  subtitle: 'Держите открытый паспорт рядом с лицом',
+                  defaultIcon: Icons.face_retouching_natural_outlined,
+                  isRequired: true,
+                ),
+                _buildDocumentCard(
+                  docType: 'drivers_license',
+                  title: 'Водительское удостоверение',
+                  subtitle: 'Для курьеров на авто и грузоперевозок',
+                  defaultIcon: Icons.directions_car_filled_outlined,
+                  isRequired: false,
+                ),
+
+                if (_errorMessage != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.red.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      _errorMessage!,
+                      style: TextStyle(
+                        color: Colors.red.shade800,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                ],
+
+                const SizedBox(height: 24),
+                SizedBox(
+                  height: 54,
+                  child: ElevatedButton(
+                    onPressed: (_isSubmitting || anyUploading) ? null : _submit,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF0F172A),
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    child: _isSubmitting
+                        ? const SizedBox(
+                            height: 20,
+                            width: 20,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : Text(
+                            anyUploading
+                                ? 'Дождитесь загрузки фото...'
+                                : 'Продолжить (Шаг 4/4)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                  ),
+                ),
+                const SizedBox(height: 24),
+              ],
+            ),
           ),
         ),
       ),

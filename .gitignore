@@ -47,3 +47,10 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+android/key.properties
+android/app/*.jks
+android/app/*.keystore
+.env.prod.json
+.env.dev.json
+build/app/outputs/symbols/

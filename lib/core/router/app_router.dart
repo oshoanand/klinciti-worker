@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../network/api_client.dart';
 import '../../features/auth/presentation/auth_screen.dart';
 import '../../features/auth/providers/auth_provider.dart';
 import '../../features/chat/data/models/chat_session_model.dart';
@@ -44,6 +43,8 @@ const _registrationRoutes = <String>[
 
 const _restrictedPrefixes = <String>[
   AppRoutes.jobDashboard,
+  AppRoutes.jobList,
+  AppRoutes.jobDetail,
   '/jobs',
   AppRoutes.chatList,
   AppRoutes.chatDetail,
@@ -66,6 +67,34 @@ bool _isRestrictedLocation(String location) {
 
 bool _isRegistrationLocation(String location) {
   return _registrationRoutes.any((r) => _matchesRoutePrefix(location, r));
+}
+
+/// Validates `?from=` redirect targets to prevent open redirects or auth/onboarding loops.
+String? _sanitizeFromRedirect(String? rawFrom) {
+  if (rawFrom == null) return null;
+  final trimmed = rawFrom.trim();
+  if (trimmed.isEmpty || !trimmed.startsWith('/') || trimmed.startsWith('//')) {
+    return null;
+  }
+
+  final parsed = Uri.tryParse(trimmed);
+  if (parsed == null || parsed.hasScheme || parsed.host.isNotEmpty) {
+    return null;
+  }
+
+  final path = parsed.path;
+  if (_matchesRoutePrefix(path, AppRoutes.login) ||
+      _matchesRoutePrefix(path, AppRoutes.onboarding)) {
+    return null;
+  }
+
+  // Approved workers should not be bounced back into onboarding steps via stale `?from=`
+  if (_isRegistrationLocation(path) &&
+      !_matchesRoutePrefix(path, AppRoutes.workerStep4)) {
+    return null;
+  }
+
+  return parsed.hasQuery ? '$path?${parsed.query}' : path;
 }
 
 /// Notifies GoRouter to re-evaluate `redirect` when auth or worker moderation
@@ -115,7 +144,7 @@ String? _evaluateRedirect(
   final location = state.matchedLocation;
   final fullUri = state.uri.toString();
 
-  // 1. Show 2-page intro onboarding on first launch
+  // 1. Show intro onboarding on first launch
   if (!hasSeenOnboarding && location != AppRoutes.onboarding) {
     return AppRoutes.onboarding;
   }
@@ -127,50 +156,51 @@ String? _evaluateRedirect(
 
   final isAuthenticated = ref.read(isAuthenticatedProvider);
   final currentUser = ref.read(currentUserProvider);
+  final hasValidSession = isAuthenticated && currentUser != null;
 
   // 2. Protect restricted routes when unauthenticated (preserve deep link)
-  if (_isRestrictedLocation(location) && !isAuthenticated) {
+  if (_isRestrictedLocation(location) && !hasValidSession) {
     final encodedFrom = Uri.encodeComponent(fullUri);
     return '${AppRoutes.login}?from=$encodedFrom';
   }
 
-  // 3. Authenticated user routing & onboarding/moderation guard
-  if (isAuthenticated && currentUser != null) {
+  // 3. Authenticated user routing & onboarding/moderation/account-status guard
+  if (hasValidSession) {
     final modStatus = ref.read(workerModerationStatusProvider);
     final needsOnboarding = ref.read(requiresWorkerOnboardingProvider);
-    final isUnapprovedWorker = modStatus != 'APPROVED' || needsOnboarding;
+    final authStatus =
+        (currentUser['authStatus'] ?? currentUser['auth_status'] ?? 'ACTIVE')
+            .toString()
+            .trim()
+            .toUpperCase();
 
-    // If already logged in and sitting on /login, restore deep link or route appropriately
+    final isAccountRestricted =
+        authStatus == 'BLOCKED' || authStatus == 'PENDING';
+    final isUnapprovedWorker =
+        modStatus != 'APPROVED' || needsOnboarding || isAccountRestricted;
+
+    // Already signed in and sitting on /login -> restore safe deep link or enter app
     if (location == AppRoutes.login) {
       if (isUnapprovedWorker) return AppRoutes.workerResolve;
-      final from = state.uri.queryParameters['from'];
-      if (from != null &&
-          from.startsWith('/') &&
-          !from.startsWith('//') &&
-          !_matchesRoutePrefix(from, AppRoutes.login)) {
-        return from;
-      }
-      return AppRoutes.home;
+      final safeFrom = _sanitizeFromRedirect(state.uri.queryParameters['from']);
+      return safeFrom ?? AppRoutes.home;
     }
 
-    // If approved live by admin while sitting on a registration/review screen, enter the app
-    // if (!isUnapprovedWorker && _isRegistrationLocation(location)) {
-    //   return AppRoutes.home;
-    // }
-
+    // Approved live by admin while on a registration/review screen -> enter app.
+    // Step 4 remains accessible so approved workers can edit payout/INN details.
     if (!isUnapprovedWorker &&
         _isRegistrationLocation(location) &&
         !_matchesRoutePrefix(location, AppRoutes.workerStep4)) {
       return AppRoutes.home;
     }
 
-    // Allow only registration, support, and chat-detail routes for unapproved workers
-    final isRegistrationOrSupportRoute =
+    // Unapproved or blocked workers can only access registration, support, and chat detail
+    final isAllowedForUnapproved =
         _isRegistrationLocation(location) ||
         _matchesRoutePrefix(location, AppRoutes.support) ||
         _matchesRoutePrefix(location, AppRoutes.chatDetail);
 
-    if (isUnapprovedWorker && !isRegistrationOrSupportRoute) {
+    if (isUnapprovedWorker && !isAllowedForUnapproved) {
       return AppRoutes.workerResolve;
     }
   }
@@ -180,31 +210,39 @@ String? _evaluateRedirect(
 
 final routerProvider = Provider<GoRouter>((ref) {
   final refreshNotifier = _RouterRefreshNotifier(ref);
-  bool hasSeenOnboardingCache = false;
 
-  // Bind global 401 & 403 APP_CONTEXT_MISMATCH / ACCOUNT_DELETED handler
-  Future.microtask(() {
-    ref.read(onUnauthorizedProvider.notifier).state = () {
-      unawaited(ref.read(authControllerProvider).clearSession());
-    };
-  });
+  // Cache the SharedPreferences singleton once so every subsequent redirect
+  // runs synchronously and immediately reflects `setBool` from OnboardingScreen.
+  SharedPreferences? cachedPrefs;
+  Future<SharedPreferences?>? inFlightPrefs;
+
+  Future<SharedPreferences?> loadPrefsOnce() {
+    return inFlightPrefs ??= SharedPreferences.getInstance()
+        .then<SharedPreferences?>((prefs) {
+          cachedPrefs = prefs;
+          return prefs;
+        })
+        .catchError((Object _) {
+          inFlightPrefs = null;
+          return null;
+        });
+  }
 
   final router = GoRouter(
     navigatorKey: rootNavigatorKey,
     initialLocation: AppRoutes.home,
     refreshListenable: refreshNotifier,
 
-    // Runs synchronously once onboarding cache is true to prevent tab-switch stalls
     redirect: (context, state) {
-      if (!hasSeenOnboardingCache) {
-        return SharedPreferences.getInstance().then((prefs) {
-          hasSeenOnboardingCache =
-              prefs.getBool('has_seen_onboarding') ?? false;
-          return _evaluateRedirect(ref, state, hasSeenOnboardingCache);
-        });
+      if (cachedPrefs != null) {
+        final hasSeen = cachedPrefs!.getBool('has_seen_onboarding') ?? false;
+        return _evaluateRedirect(ref, state, hasSeen);
       }
 
-      return _evaluateRedirect(ref, state, true);
+      return loadPrefsOnce().then((prefs) {
+        final hasSeen = prefs?.getBool('has_seen_onboarding') ?? true;
+        return _evaluateRedirect(ref, state, hasSeen);
+      });
     },
 
     errorBuilder: (context, state) => _WorkerRouteNotFoundScreen(
@@ -256,15 +294,23 @@ final routerProvider = Provider<GoRouter>((ref) {
         parentNavigatorKey: rootNavigatorKey,
         path: AppRoutes.jobList,
         builder: (context, state) {
-          final status = state.uri.queryParameters['status'] ?? 'ACCEPTED';
-          return JobListScreen(status: status);
+          final status = (state.uri.queryParameters['status'] ?? 'ACCEPTED')
+              .trim()
+              .toUpperCase();
+          return JobListScreen(status: status.isEmpty ? 'ACCEPTED' : status);
         },
       ),
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
         path: '${AppRoutes.jobDetail}/:id',
         builder: (context, state) {
-          final jobId = state.pathParameters['id'] ?? '';
+          final jobId = (state.pathParameters['id'] ?? '').trim();
+          if (jobId.isEmpty) {
+            return _WorkerRouteNotFoundScreen(
+              uri: state.uri.toString(),
+              isAuthenticated: ref.read(isAuthenticatedProvider),
+            );
+          }
           return JobDetailScreen(jobId: jobId);
         },
       ),
@@ -317,7 +363,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         parentNavigatorKey: rootNavigatorKey,
         path: '${AppRoutes.chatDetail}/:sessionId',
         builder: (context, state) {
-          final sessionId = state.pathParameters['sessionId'] ?? '';
+          final rawSessionId = (state.pathParameters['sessionId'] ?? '').trim();
           final query = state.uri.queryParameters;
 
           final extraSession = state.extra is ChatSessionModel
@@ -326,6 +372,14 @@ final routerProvider = Provider<GoRouter>((ref) {
           final extraMap = state.extra is Map
               ? Map<String, dynamic>.from(state.extra as Map)
               : null;
+
+          final resolvedSessionId = (extraSession?.id ?? rawSessionId).trim();
+          if (resolvedSessionId.isEmpty) {
+            return _WorkerRouteNotFoundScreen(
+              uri: state.uri.toString(),
+              isAuthenticated: ref.read(isAuthenticatedProvider),
+            );
+          }
 
           final resolvedPartnerId =
               (extraSession != null && extraSession.partnerId.isNotEmpty)
@@ -345,7 +399,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               query['partnerAvatar'];
 
           return ChatDetailScreen(
-            sessionId: extraSession?.id ?? sessionId,
+            sessionId: resolvedSessionId,
             partnerId: resolvedPartnerId,
             partnerName: resolvedPartnerName,
             partnerAvatar: resolvedPartnerAvatar,

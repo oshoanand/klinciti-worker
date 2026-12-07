@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/api_client.dart';
@@ -191,6 +192,12 @@ class OtpDispatchResult {
 class WorkerAuthRepository {
   static const String appContext = kAppContext;
 
+  /// Marks public `/auth/*` requests so `ApiClient` never attaches stale Bearer JWTs
+  /// or triggers session-expiry logouts on expected 401 credential failures.
+  static final Options _publicAuthOptions = Options(
+    extra: const <String, dynamic>{'skipAuth': true},
+  );
+
   final ApiClient _api;
 
   WorkerAuthRepository(this._api);
@@ -242,6 +249,7 @@ class WorkerAuthRepository {
           'password': password,
           'appContext': appContext,
         },
+        options: _publicAuthOptions,
       );
       if (response.data is! Map) {
         throw ApiException('Некорректный ответ сервера при входе');
@@ -279,6 +287,7 @@ class WorkerAuthRepository {
           'appContext': appContext,
           'termsAccepted': termsAccepted,
         },
+        options: _publicAuthOptions,
       );
       return WorkerRegisterResult.fromJson(_asMap(response.data));
     } catch (e) {
@@ -307,6 +316,7 @@ class WorkerAuthRepository {
           'context': validContext,
           'appContext': appContext,
         },
+        options: _publicAuthOptions,
       );
       return WorkerAuthSessionResult.fromJson(_asMap(response.data));
     } catch (e) {
@@ -329,6 +339,7 @@ class WorkerAuthRepository {
           'context': validContext,
           'appContext': appContext,
         },
+        options: _publicAuthOptions,
       );
       return OtpDispatchResult.fromJson(_asMap(response.data));
     } catch (e) {
@@ -347,6 +358,7 @@ class WorkerAuthRepository {
       final response = await _api.dio.post(
         '/auth/forgot-password',
         data: {'identifier': normalizeIdentifier(identifier)},
+        options: _publicAuthOptions,
       );
       return _asMap(response.data)['message']?.toString() ??
           'Код для сброса пароля отправлен';
@@ -370,6 +382,7 @@ class WorkerAuthRepository {
           'otp': otp.trim(),
           'newPassword': newPassword,
         },
+        options: _publicAuthOptions,
       );
       return _asMap(response.data)['message']?.toString() ??
           'Пароль успешно изменен';
@@ -384,6 +397,7 @@ class WorkerAuthRepository {
   // ==========================================
 
   /// GET /api/workers/onboarding/status
+  /// Authenticated request (intentionally omits `_publicAuthOptions`).
   /// Returns null on transient errors so login/startup never hard-fails.
   Future<JsonMap?> fetchWorkerOnboardingStatus() async {
     try {

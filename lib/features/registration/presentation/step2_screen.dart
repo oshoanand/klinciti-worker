@@ -37,6 +37,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
   final _vehicleNumberController = TextEditingController();
 
   bool _isSubmitting = false;
+  bool _isLoggingOut = false;
 
   // Stores both selected main category IDs and subcategory IDs
   final Set<String> _selectedCategoryIds = {};
@@ -116,15 +117,26 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
     });
   }
 
+  Future<void> _handleLogout() async {
+    if (_isLoggingOut || _isSubmitting) return;
+    setState(() => _isLoggingOut = true);
+    try {
+      await ref.read(authControllerProvider).logout(context);
+    } finally {
+      if (mounted) setState(() => _isLoggingOut = false);
+    }
+  }
+
   Future<void> _submit() async {
-    if (_isSubmitting) return;
+    if (_isSubmitting || _isLoggingOut) return;
     FocusScope.of(context).unfocus();
 
     if (!_formKey.currentState!.validate()) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Проверьте заполнение обязательных полей'),
-          backgroundColor: Colors.red,
+          backgroundColor: Color(0xFFDC2626),
+          behavior: SnackBarBehavior.floating,
         ),
       );
       return;
@@ -134,7 +146,8 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Выберите хотя бы одну категорию услуг'),
-          backgroundColor: Colors.red,
+          backgroundColor: Color(0xFFDC2626),
+          behavior: SnackBarBehavior.floating,
         ),
       );
       return;
@@ -169,6 +182,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
 
     try {
       await ref.read(registrationProvider.notifier).submitStep2ToServer();
+      if (!mounted) return;
 
       await ref.read(authControllerProvider).updateCurrentUser({
         'onboardingStep': 3,
@@ -180,15 +194,20 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
     } on ApiException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.message), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text(e.message),
+            backgroundColor: const Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
+          ),
         );
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Ошибка сохранения: $e'),
-            backgroundColor: Colors.red,
+          const SnackBar(
+            content: Text('Не удалось сохранить анкету. Попробуйте позже.'),
+            backgroundColor: Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -360,10 +379,21 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
         actions: [
           IconButton(
             tooltip: 'Выйти из аккаунта',
-            icon: const Icon(LucideIcons.log_out, color: Colors.red, size: 20),
-            onPressed: _isSubmitting
-                ? null
-                : () => ref.read(authControllerProvider).logout(context),
+            icon: _isLoggingOut
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Color(0xFFDC2626),
+                    ),
+                  )
+                : const Icon(
+                    LucideIcons.log_out,
+                    color: Color(0xFFDC2626),
+                    size: 20,
+                  ),
+            onPressed: (_isSubmitting || _isLoggingOut) ? null : _handleLogout,
           ),
         ],
       ),
@@ -426,23 +456,26 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
                     ),
                   ),
                 ],
-                onChanged: (val) {
-                  if (val != null && val != _legalType) {
-                    setState(() {
-                      final oldWasOOO = _legalType == LegalType.ooo;
-                      final newIsOOO = val == LegalType.ooo;
-                      _legalType = val;
-                      if (oldWasOOO != newIsOOO) {
-                        _innController.clear();
-                      }
-                    });
-                  }
-                },
+                onChanged: _isSubmitting
+                    ? null
+                    : (val) {
+                        if (val != null && val != _legalType) {
+                          setState(() {
+                            final oldWasOOO = _legalType == LegalType.ooo;
+                            final newIsOOO = val == LegalType.ooo;
+                            _legalType = val;
+                            if (oldWasOOO != newIsOOO) {
+                              _innController.clear();
+                            }
+                          });
+                        }
+                      },
               ),
               const SizedBox(height: 16),
 
               TextFormField(
                 controller: _innController,
+                enabled: !_isSubmitting,
                 keyboardType: TextInputType.number,
                 inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                 maxLength: innLength,
@@ -452,8 +485,9 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
                   icon: LucideIcons.file_text,
                 ).copyWith(counterText: ''),
                 validator: (val) {
-                  if (val == null || val.trim().isEmpty) return 'Введите ИНН';
-                  if (val.trim().length != innLength) {
+                  final text = val?.trim() ?? '';
+                  if (text.isEmpty) return 'Введите ИНН';
+                  if (text.length != innLength) {
                     return 'ИНН должен содержать $innLength цифр';
                   }
                   return null;
@@ -464,6 +498,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
               if (_legalType != LegalType.selfEmployed) ...[
                 TextFormField(
                   controller: _companyController,
+                  enabled: !_isSubmitting,
                   textCapitalization: TextCapitalization.words,
                   decoration: _inputDecoration(
                     label: _legalType == LegalType.ip
@@ -494,6 +529,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
               const SizedBox(height: 16),
               TextFormField(
                 controller: _cityController,
+                enabled: !_isSubmitting,
                 textCapitalization: TextCapitalization.words,
                 decoration: _inputDecoration(
                   label: 'Город *',
@@ -506,6 +542,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
               const SizedBox(height: 16),
               TextFormField(
                 controller: _addressController,
+                enabled: !_isSubmitting,
                 textCapitalization: TextCapitalization.sentences,
                 decoration: _inputDecoration(
                   label: 'Адрес проживания / Офиса *',
@@ -518,20 +555,22 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
               const SizedBox(height: 16),
               TextFormField(
                 controller: _experienceController,
+                enabled: !_isSubmitting,
                 keyboardType: TextInputType.number,
+                maxLength: 2,
                 inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                 decoration: _inputDecoration(
                   label: 'Опыт работы (полных лет) *',
                   hint: 'Например: 3',
                   icon: LucideIcons.calendar,
-                ),
+                ).copyWith(counterText: ''),
                 validator: (v) {
                   if (v == null || v.trim().isEmpty) {
                     return 'Укажите опыт работы';
                   }
                   final parsed = int.tryParse(v.trim());
-                  if (parsed == null || parsed < 0) {
-                    return 'Введите корректное число';
+                  if (parsed == null || parsed < 0 || parsed > 70) {
+                    return 'Введите корректное число (0–70)';
                   }
                   return null;
                 },
@@ -540,12 +579,13 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
 
               TextFormField(
                 controller: _descriptionController,
+                enabled: !_isSubmitting,
                 maxLines: 3,
                 minLines: 2,
                 maxLength: 1000,
                 textCapitalization: TextCapitalization.sentences,
                 decoration: _inputDecoration(
-                  label: 'О себе и своем опыте *',
+                  label: 'О себе и своём опыте *',
                   hint: 'Расскажите о своих навыках, инструментах и выполненных работах...',
                   icon: LucideIcons.clipboard_list,
                 ),
@@ -581,13 +621,16 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
                     style: TextStyle(fontSize: 12.5),
                   ),
                   value: _hasVehicle,
-                  onChanged: (val) => setState(() => _hasVehicle = val),
+                  onChanged: _isSubmitting
+                      ? null
+                      : (val) => setState(() => _hasVehicle = val),
                 ),
               ),
               if (_hasVehicle) ...[
                 const SizedBox(height: 14),
                 TextFormField(
                   controller: _vehicleModelController,
+                  enabled: !_isSubmitting,
                   textCapitalization: TextCapitalization.words,
                   decoration: _inputDecoration(
                     label: 'Марка и модель авто *',
@@ -604,6 +647,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
                 const SizedBox(height: 14),
                 TextFormField(
                   controller: _vehicleNumberController,
+                  enabled: !_isSubmitting,
                   textCapitalization: TextCapitalization.characters,
                   decoration: _inputDecoration(
                     label: 'Госномер авто *',
@@ -669,24 +713,30 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
                   padding: EdgeInsets.symmetric(vertical: 32),
                   child: Center(child: CircularProgressIndicator()),
                 ),
-                error: (err, _) => Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  child: Column(
-                    children: [
-                      Text(
-                        'Не удалось загрузить категории: $err',
-                        style: const TextStyle(color: Colors.red),
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 8),
-                      OutlinedButton.icon(
-                        onPressed: () => ref.invalidate(categoriesTreeProvider),
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('Повторить'),
-                      ),
-                    ],
-                  ),
-                ),
+                error: (err, _) {
+                  final errMsg = err is ApiException
+                      ? err.message
+                      : 'Не удалось загрузить список категорий.';
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: Column(
+                      children: [
+                        Text(
+                          errMsg,
+                          style: const TextStyle(color: Color(0xFFDC2626)),
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(
+                          onPressed: () =>
+                              ref.invalidate(categoriesTreeProvider),
+                          icon: const Icon(Icons.refresh),
+                          label: const Text('Повторить'),
+                        ),
+                      ],
+                    ),
+                  );
+                },
                 data: _buildCategoryTree,
               ),
 
@@ -694,7 +744,7 @@ class _Step2ScreenState extends ConsumerState<Step2Screen> {
               SizedBox(
                 height: 54,
                 child: ElevatedButton(
-                  onPressed: _isSubmitting ? null : _submit,
+                  onPressed: (_isSubmitting || _isLoggingOut) ? null : _submit,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xFF0F172A),
                     foregroundColor: Colors.white,

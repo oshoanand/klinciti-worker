@@ -78,7 +78,6 @@ final authControllerProvider = Provider<AuthController>((ref) {
 // 3. AUTH CONTROLLER IMPLEMENTATION (WORKER APP)
 // ==========================================
 class AuthController {
-  static const String _jwtKey = StorageKeys.jwtToken;
   static const String _userIdKey = StorageKeys.userId;
   static const String _userDataKey = StorageKeys.userData;
 
@@ -87,6 +86,7 @@ class AuthController {
   final Ref _ref;
 
   String? _lastPersistedUserJson;
+  bool _isLoggingOut = false;
 
   AuthController(this._api, this._repo, this._ref);
 
@@ -137,14 +137,15 @@ class AuthController {
 
   Future<void> checkInitialAuth() async {
     try {
-      final results = await Future.wait([
-        _api.storage.read(key: _jwtKey),
+      // Uses `_api.getToken()` so ApiClient's in-memory JWT cache is warmed once
+      final results = await Future.wait<String?>([
+        _api.getToken(),
         _api.storage.read(key: _userIdKey),
         _api.storage.read(key: _userDataKey),
       ]);
 
-      final token = results[0];
-      final userId = results[1];
+      final token = results[0]?.trim();
+      final userId = results[1]?.trim();
       final userDataStr = results[2];
 
       if (token != null &&
@@ -172,7 +173,7 @@ class AuthController {
         _ref.read(isAuthenticatedProvider.notifier).state = true;
         _bumpSessionEpoch();
 
-        // Refresh live moderation/onboarding status & start FCM/Socket non-blockingly
+        // Refresh live moderation/auth status & start FCM/Socket non-blockingly
         unawaited(_syncLiveWorkerStatus(expectedUserId: userId));
         unawaited(_initRealtimeServices(userId));
       } else {
@@ -210,8 +211,9 @@ class AuthController {
     final normalizedUser = result.toNormalizedUserMap();
     final encodedUser = jsonEncode(normalizedUser);
 
-    await Future.wait([
-      _api.storage.write(key: _jwtKey, value: token),
+    // Sync ApiClient's in-memory JWT cache atomically with secure storage
+    await Future.wait<void>([
+      _api.saveToken(token),
       _api.storage.write(key: _userIdKey, value: userId),
       _api.storage.write(key: _userDataKey, value: encodedUser),
     ]);
@@ -222,9 +224,15 @@ class AuthController {
     _ref.read(isAuthenticatedProvider.notifier).state = true;
     _bumpSessionEpoch();
 
-    // Fetch live moderation/onboarding step right after login if available
-    await _syncLiveWorkerStatus(expectedUserId: userId);
-    unawaited(_initRealtimeServices(userId));
+    // Bound startup status sync so flaky networks never stall login navigation
+    await _syncLiveWorkerStatus(expectedUserId: userId)
+        .timeout(const Duration(seconds: 5), onTimeout: () {});
+
+    // Only start real-time services if the session was not cleared during status sync
+    final activeUserId = _ref.read(currentUserProvider)?['id']?.toString();
+    if (_ref.read(isAuthenticatedProvider) && activeUserId == userId) {
+      unawaited(_initRealtimeServices(userId));
+    }
   }
 
   Future<void> saveSession(Map<String, dynamic> data) async {
@@ -238,7 +246,9 @@ class AuthController {
 
     // Abort if the user logged out or switched accounts while request was in flight
     final current = _ref.read(currentUserProvider);
-    if (current == null || current['id']?.toString() != expectedUserId) {
+    if (!_ref.read(isAuthenticatedProvider) ||
+        current == null ||
+        current['id']?.toString() != expectedUserId) {
       return;
     }
 
@@ -247,6 +257,10 @@ class AuthController {
             ?.toString()
             .trim()
             .toUpperCase();
+    final authStatus = (statusData['authStatus'] ?? statusData['auth_status'])
+        ?.toString()
+        .trim()
+        .toUpperCase();
     final step = statusData['currentStep'] ?? statusData['onboardingStep'];
     final reason =
         statusData['rejectionReason'] ?? statusData['rejection_reason'];
@@ -258,13 +272,19 @@ class AuthController {
         'moderationStatus': modStatus,
         'moderation_status': modStatus,
       },
+      if (authStatus != null && authStatus.isNotEmpty) ...{
+        'authStatus': authStatus,
+        'auth_status': authStatus,
+      },
       if (onboardingCompleted is bool) ...{
         'onboardingCompleted': onboardingCompleted,
         'onboarding_completed': onboardingCompleted,
         'requiresOnboarding': !onboardingCompleted && modStatus != 'APPROVED',
       },
       if (step != null) 'onboardingStep': step,
-      'rejectionReason': reason,
+      if (statusData.containsKey('rejectionReason') ||
+          statusData.containsKey('rejection_reason'))
+        'rejectionReason': reason,
     });
   }
 
@@ -278,7 +298,11 @@ class AuthController {
 
     _lastPersistedUserJson = encoded;
     _ref.read(currentUserProvider.notifier).state = merged;
-    await _api.storage.write(key: _userDataKey, value: encoded);
+    try {
+      await _api.storage.write(key: _userDataKey, value: encoded);
+    } catch (_) {
+      // Non-fatal storage error
+    }
   }
 
   // ==========================================
@@ -364,20 +388,25 @@ class AuthController {
   // ==========================================
 
   Future<void> logout(BuildContext context) async {
+    if (_isLoggingOut) return;
+    _isLoggingOut = true;
+
     try {
       final currentUser = _ref.read(currentUserProvider);
       final notifService = _ref.read(notificationServiceProvider);
-
-      await notifService.unregisterTokenOnLogout();
-
       final mobile = currentUser?['mobile']?.toString();
-      if (mobile != null && mobile.isNotEmpty) {
-        await notifService.unsubscribeFromTopics(mobile);
-      }
+
+      // Always unregister FCM token (while JWT is still valid) & unsubscribe topics
+      // even for email-only workers, bounded so offline logout stays instant.
+      await Future.wait<void>([
+        notifService.unregisterTokenOnLogout(),
+        notifService.unsubscribeFromTopics(mobile),
+      ]).timeout(const Duration(seconds: 4));
     } catch (e) {
       _debugLog('⚠️ Worker FCM logout cleanup error (ignored): $e');
     } finally {
       await clearSession();
+      _isLoggingOut = false;
 
       if (context.mounted) {
         context.go(AppRoutes.login);
@@ -389,11 +418,8 @@ class AuthController {
   Future<void> clearSession() async {
     _ref.read(socketServiceProvider).disconnect();
 
-    await Future.wait([
-      _api.storage.delete(key: _jwtKey),
-      _api.storage.delete(key: _userIdKey),
-      _api.storage.delete(key: _userDataKey),
-    ]);
+    // Clears both SecureStorage AND ApiClient's in-memory JWT cache
+    await _api.clearSession();
 
     _lastPersistedUserJson = null;
     _ref.read(activeChatSessionProvider.notifier).state = null;
@@ -407,7 +433,7 @@ class AuthController {
   // ==========================================
 
   Future<void> _initRealtimeServices(String userId) async {
-    await Future.wait([
+    await Future.wait<void>([
       _ref
           .read(notificationServiceProvider)
           .registerTokenAfterLogin()

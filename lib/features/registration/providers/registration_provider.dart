@@ -47,7 +47,7 @@ class RegistrationState {
   final String? passportNumber;
   final Map<String, String?> uploadedDocUrls;
 
-  // Данные Шага 4 (Банковские реквизиты РФ)
+  // Данные Шага 4 (Банковские реквизиты РФ — необязательно на этапе регистрации)
   final String? bankName;
   final String? bankBik;
   final String? checkingAccount;
@@ -93,6 +93,7 @@ class RegistrationState {
     String? passportNumber,
     Map<String, String?>? uploadedDocUrls,
     String? bankName,
+    bool clearBankDetails = false,
     String? bankBik,
     String? checkingAccount,
     String? correspondentAccount,
@@ -116,10 +117,14 @@ class RegistrationState {
       dateOfBirth: dateOfBirth ?? this.dateOfBirth,
       passportNumber: passportNumber ?? this.passportNumber,
       uploadedDocUrls: uploadedDocUrls ?? this.uploadedDocUrls,
-      bankName: bankName ?? this.bankName,
-      bankBik: bankBik ?? this.bankBik,
-      checkingAccount: checkingAccount ?? this.checkingAccount,
-      correspondentAccount: correspondentAccount ?? this.correspondentAccount,
+      bankName: clearBankDetails ? null : (bankName ?? this.bankName),
+      bankBik: clearBankDetails ? null : (bankBik ?? this.bankBik),
+      checkingAccount: clearBankDetails
+          ? null
+          : (checkingAccount ?? this.checkingAccount),
+      correspondentAccount: clearBankDetails
+          ? null
+          : (correspondentAccount ?? this.correspondentAccount),
     );
   }
 }
@@ -175,16 +180,16 @@ class RegistrationNotifier extends Notifier<RegistrationState> {
 
     state = state.copyWith(
       legalType: legalType,
-      inn: inn,
+      inn: inn.trim(),
       companyName: cleanCompany,
       clearCompanyName:
           legalType == LegalType.selfEmployed ||
           cleanCompany == null ||
           cleanCompany.isEmpty,
-      city: city,
-      address: address,
-      experience: experience,
-      description: description,
+      city: city.trim(),
+      address: address.trim(),
+      experience: experience.trim(),
+      description: description.trim(),
       hasVehicle: hasVehicle,
       vehicleModel: hasVehicle ? cleanModel : null,
       clearVehicleModel:
@@ -216,11 +221,15 @@ class RegistrationNotifier extends Notifier<RegistrationState> {
     required String correspondentAccount,
   }) {
     state = state.copyWith(
-      bankName: bankName,
-      bankBik: bankBik,
-      checkingAccount: checkingAccount,
-      correspondentAccount: correspondentAccount,
+      bankName: bankName.trim(),
+      bankBik: bankBik.trim(),
+      checkingAccount: checkingAccount.trim(),
+      correspondentAccount: correspondentAccount.trim(),
     );
+  }
+
+  void clearStep4Draft() {
+    state = state.copyWith(clearBankDetails: true);
   }
 
   void updateCategories(List<String> categoryIds) {
@@ -247,8 +256,16 @@ class RegistrationNotifier extends Notifier<RegistrationState> {
     await ref.read(registrationApiProvider).submitStep2(payload);
   }
 
-  Future<void> submitStep4ToServer() async {
+  /// Submits Russian bank requisites OR completes onboarding with `skip: true`
+  /// so workers can fill payout details later in their profile.
+  Future<void> submitStep4ToServer({bool skip = false}) async {
+    if (skip) {
+      await ref.read(registrationApiProvider).submitStep4({'skip': true});
+      return;
+    }
+
     final payload = <String, dynamic>{
+      'skip': false,
       'bankName': state.bankName,
       'bankBik': state.bankBik,
       'checkingAccount': state.checkingAccount,
@@ -277,6 +294,7 @@ class RegistrationController {
           ? Map<String, dynamic>.from(raw['data'] as Map)
           : raw;
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -325,6 +343,7 @@ class RegistrationController {
         return root.copyWith(subcategories: subs);
       }).toList();
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -333,6 +352,7 @@ class RegistrationController {
     try {
       await _api.dio.post('/workers/onboarding/step-2', data: data);
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -348,6 +368,7 @@ class RegistrationController {
         isGetRequest: false,
       );
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -356,6 +377,7 @@ class RegistrationController {
     try {
       await _api.dio.post('/workers/onboarding/step-3', data: data);
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -364,6 +386,7 @@ class RegistrationController {
     try {
       await _api.dio.post('/workers/onboarding/step-4', data: data);
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }

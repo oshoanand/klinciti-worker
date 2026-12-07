@@ -40,6 +40,9 @@ final notificationServiceProvider = Provider<NotificationService>((ref) {
 class NotificationService with WidgetsBindingObserver {
   static const String _urgentChannelId = 'klinciti_high_priority';
   static const String _generalChannelId = 'klinciti_general';
+  static const String _androidNotificationIcon = '@drawable/ic_stat_klinciti';
+  // Keep in sync with android/app/src/main/res/values/colors.xml
+  static const Color _androidNotificationColor = Color(0xFF0F172A);
   static const Duration _dedupeWindow = Duration(seconds: 60);
 
   static const Set<String> _walletSubTypes = {
@@ -149,56 +152,70 @@ class NotificationService with WidgetsBindingObserver {
       _routeFromData(data);
     });
 
-    // 2. Terminated -> Launched via FCM tap
-    final initialMessage = await _fcm.getInitialMessage();
+    // 2. Terminated -> Launched via FCM or local notification tap
+    RemoteMessage? initialMessage;
+    try {
+      initialMessage = await _fcm.getInitialMessage();
+    } catch (e) {
+      log('⚠️ Failed to read initial Worker FCM message: $e');
+    }
+
     if (initialMessage != null) {
       final data = Map<String, dynamic>.from(initialMessage.data);
       if (_matchesWorkerContext(data)) {
         _scheduleTerminatedRoute(data);
       }
     } else {
-      // 3. Terminated -> Launched via local notification tap
-      final launchDetails = await _localPlugin
-          .getNotificationAppLaunchDetails();
-      final launchPayload = launchDetails?.notificationResponse?.payload;
-      if (launchDetails?.didNotificationLaunchApp == true &&
-          launchPayload != null &&
-          launchPayload.isNotEmpty) {
-        final decoded = _decodeJsonMap(launchPayload);
-        if (decoded != null && _matchesWorkerContext(decoded)) {
-          _scheduleTerminatedRoute(decoded);
+      try {
+        final launchDetails = await _localPlugin
+            .getNotificationAppLaunchDetails();
+        final launchPayload = launchDetails?.notificationResponse?.payload;
+        if (launchDetails?.didNotificationLaunchApp == true &&
+            launchPayload != null &&
+            launchPayload.isNotEmpty) {
+          final decoded = _decodeJsonMap(launchPayload);
+          if (decoded != null && _matchesWorkerContext(decoded)) {
+            _scheduleTerminatedRoute(decoded);
+          }
         }
+      } catch (e) {
+        log('⚠️ Failed to read Worker local launch details: $e');
       }
     }
 
-    final settings = await _fcm.requestPermission(
-      alert: true,
-      badge: true,
-      sound: true,
-      provisional: true,
+    // 3. Subscribe unconditionally so live refreshes and late OS permission toggles work
+    _tokenRefreshSub = _fcm.onTokenRefresh.listen((newToken) {
+      if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
+      unawaited(_registerDeviceToken(newToken, forceRegister: true));
+    });
+
+    _onMessageSub = FirebaseMessaging.onMessage.listen(
+      _handleFcmForegroundMessage,
     );
 
-    if (_isDisposed) return;
-
-    if (settings.authorizationStatus == AuthorizationStatus.authorized ||
-        settings.authorizationStatus == AuthorizationStatus.provisional) {
-      if (!kIsWeb && Platform.isIOS) {
-        await _fcm.setForegroundNotificationPresentationOptions(
-          alert: false,
-          badge: true,
-          sound: false,
-        );
-      }
-
-      // Register refreshed tokens only while a validated WORKER session is active
-      _tokenRefreshSub = _fcm.onTokenRefresh.listen((newToken) {
-        if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
-        unawaited(_registerDeviceToken(newToken, forceRegister: true));
-      });
-
-      _onMessageSub = FirebaseMessaging.onMessage.listen(
-        _handleFcmForegroundMessage,
+    // 4. Request real alert permission (provisional: false ensures iOS shows the prompt)
+    try {
+      final settings = await _fcm.requestPermission(
+        alert: true,
+        badge: true,
+        sound: true,
+        provisional: false,
       );
+
+      if (_isDisposed) return;
+
+      if (settings.authorizationStatus == AuthorizationStatus.authorized ||
+          settings.authorizationStatus == AuthorizationStatus.provisional) {
+        if (!kIsWeb && Platform.isIOS) {
+          await _fcm.setForegroundNotificationPresentationOptions(
+            alert: false,
+            badge: true,
+            sound: false,
+          );
+        }
+      }
+    } catch (e) {
+      log('⚠️ Worker FCM permission setup failed (non-GMS device?): $e');
     }
   }
 
@@ -252,8 +269,7 @@ class NotificationService with WidgetsBindingObserver {
       ),
     );
 
-    // Switch to '@drawable/ic_stat_klinciti' once the monochrome vector asset is added
-    const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+    const androidInit = AndroidInitializationSettings(_androidNotificationIcon);
     const iosInit = DarwinInitializationSettings();
 
     await _localPlugin.initialize(
@@ -262,6 +278,14 @@ class NotificationService with WidgetsBindingObserver {
     );
 
     _isLocalPluginReady = true;
+  }
+
+  String? _firstNonEmpty(List<dynamic> candidates) {
+    for (final item in candidates) {
+      final value = item?.toString().trim();
+      if (value != null && value.isNotEmpty) return value;
+    }
+    return null;
   }
 
   Map<String, dynamic>? _decodeJsonMap(dynamic raw) {
@@ -282,15 +306,13 @@ class NotificationService with WidgetsBindingObserver {
   /// Accepts notifications targeted to WORKER or unscoped broadcasts (null/empty).
   bool _matchesWorkerContext(Map<String, dynamic> data) {
     final nested = _decodeJsonMap(data['data']);
-    final raw =
-        (data['appContext'] ??
-                data['app_context'] ??
-                nested?['appContext'] ??
-                nested?['app_context'])
-            ?.toString()
-            .trim()
-            .toUpperCase();
-    if (raw == null || raw.isEmpty) return true;
+    final raw = _firstNonEmpty([
+      data['appContext'],
+      data['app_context'],
+      nested?['appContext'],
+      nested?['app_context'],
+    ])?.toUpperCase();
+    if (raw == null) return true;
     return raw == kAppContext;
   }
 
@@ -301,8 +323,10 @@ class NotificationService with WidgetsBindingObserver {
   Future<void> registerTokenAfterLogin() async {
     if (_isDisposed) return;
     try {
-      final fcmToken = await _fcm.getToken();
-      if (fcmToken != null && fcmToken.isNotEmpty) {
+      final fcmToken = await _fcm.getToken().timeout(
+        const Duration(seconds: 8),
+      );
+      if (fcmToken != null && fcmToken.trim().isNotEmpty) {
         await _registerDeviceToken(fcmToken, forceRegister: true);
       }
     } catch (e) {
@@ -312,11 +336,18 @@ class NotificationService with WidgetsBindingObserver {
 
   Future<void> unregisterTokenOnLogout() async {
     try {
-      final fcmToken = await _fcm.getToken();
+      String? fcmToken;
+      try {
+        fcmToken = await _fcm.getToken().timeout(const Duration(seconds: 3));
+      } catch (_) {
+        fcmToken = _lastRegisteredToken;
+      }
+
       await _apiClient.dio.post(
         '/fcm/remove-fcm',
         data: {
-          if (fcmToken != null && fcmToken.isNotEmpty) 'fcmToken': fcmToken,
+          if (fcmToken != null && fcmToken.trim().isNotEmpty)
+            'fcmToken': fcmToken.trim(),
           'appContext': kAppContext,
         },
       );
@@ -341,6 +372,8 @@ class NotificationService with WidgetsBindingObserver {
       final topics = <String>[
         'kilinciti_workers_topic',
         'klinciti_workers_topic',
+        'kilinciti_customers_topic',
+        'klinciti_customers_topic',
       ];
 
       final legacyTopic = _buildMobileTopic(mobile);
@@ -392,9 +425,8 @@ class NotificationService with WidgetsBindingObserver {
   String _currentWorkerId() {
     try {
       final user = _ref.read(currentUserProvider);
-      return (user?['id'] ?? user?['user_id'] ?? user?['userId'] ?? '')
-          .toString()
-          .trim();
+      return _firstNonEmpty([user?['id'], user?['user_id'], user?['userId']]) ??
+          '';
     } catch (_) {
       return '';
     }
@@ -406,7 +438,7 @@ class NotificationService with WidgetsBindingObserver {
     final type = data['type']?.toString().trim().toUpperCase() ?? '';
     final subType = data['subType']?.toString().trim().toUpperCase() ?? '';
     final rawUrl = data['url']?.toString().trim() ?? '';
-    final jobId = (data['jobId'] ?? data['orderId'] ?? '').toString().trim();
+    final jobId = _firstNonEmpty([data['jobId'], data['orderId']]) ?? '';
 
     final isWalletEvent = _isWalletEvent(type, subType, rawUrl);
     final isReviewEvent = _reviewSubTypes.contains(subType);
@@ -458,44 +490,43 @@ class NotificationService with WidgetsBindingObserver {
     // Keep Riverpod providers synced even when native OS FCM displays the background alert
     _refreshStateForEvent(payloadData);
 
-    // Prevent white local banner from racing Android/iOS native FCM while backgrounded/locked
+    // Prevent local banner from racing Android/iOS native FCM while backgrounded/locked
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
     final isForeground =
         _isAppInForeground &&
-        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed);
     if (fromSocket && !isForeground) return;
+
+    final cleanId = id.trim().isNotEmpty
+        ? id.trim()
+        : DateTime.now().microsecondsSinceEpoch.toString();
 
     final now = DateTime.now();
     _recentNotificationIds.removeWhere(
       (_, timestamp) => now.difference(timestamp) > _dedupeWindow,
     );
 
-    if (_recentNotificationIds.containsKey(id)) return;
-    _recentNotificationIds[id] = now;
+    if (_recentNotificationIds.containsKey(cleanId)) return;
+    _recentNotificationIds[cleanId] = now;
 
     final type = payloadData['type']?.toString().trim().toUpperCase() ?? '';
-    final sessionId =
-        (payloadData['sessionId'] ??
-                payloadData['chatSessionId'] ??
-                payloadData['chat_session_id'] ??
-                payloadData['chatId'])
-            ?.toString()
-            .trim();
-    final partnerId =
-        (payloadData['partnerId'] ??
-                payloadData['senderId'] ??
-                payloadData['sender_id'])
-            ?.toString()
-            .trim();
+    final sessionId = _firstNonEmpty([
+      payloadData['sessionId'],
+      payloadData['chatSessionId'],
+      payloadData['chat_session_id'],
+      payloadData['chatId'],
+    ]);
+    final partnerId = _firstNonEmpty([
+      payloadData['partnerId'],
+      payloadData['senderId'],
+      payloadData['sender_id'],
+    ]);
 
     final activeSessionId = _ref.read(activeChatSessionProvider);
     if (activeSessionId != null && activeSessionId.isNotEmpty) {
       final matchesActiveRoom =
-          (sessionId != null &&
-              sessionId.isNotEmpty &&
-              activeSessionId == sessionId) ||
-          (partnerId != null &&
-              partnerId.isNotEmpty &&
-              activeSessionId == 'new_$partnerId');
+          (sessionId != null && activeSessionId == sessionId) ||
+          (partnerId != null && activeSessionId == 'new_$partnerId');
       if (matchesActiveRoom) {
         return;
       }
@@ -510,7 +541,6 @@ class NotificationService with WidgetsBindingObserver {
 
         if (type.contains('CHAT') &&
             sessionId != null &&
-            sessionId.isNotEmpty &&
             currentRoute.contains('${AppRoutes.chatDetail}/$sessionId')) {
           return;
         }
@@ -531,36 +561,45 @@ class NotificationService with WidgetsBindingObserver {
     // Matches Android FCM native notify(gcm.n.tag, 0) so identical IDs replace in place
     final int notificationIntId = (!kIsWeb && Platform.isAndroid)
         ? 0
-        : (id.hashCode & 0x7FFFFFFF);
+        : (cleanId.hashCode & 0x7FFFFFFF);
 
-    _localPlugin.show(
-      notificationIntId,
-      title,
-      body,
-      NotificationDetails(
-        android: AndroidNotificationDetails(
-          isUrgent ? _urgentChannelId : _generalChannelId,
-          isUrgent ? 'Важные уведомления' : 'Новости и обновления',
-          channelDescription: isUrgent
-              ? 'Уведомления о новых заказах, выплатах и сообщениях'
-              : 'Акции, поздравления и общие новости Klinciti',
-          tag: id,
-          color: const Color(0xFF0F172A),
-          importance: isUrgent ? Importance.max : Importance.defaultImportance,
-          priority: isUrgent ? Priority.high : Priority.defaultPriority,
-          enableVibration: isUrgent,
-          playSound: true,
-        ),
-        iOS: DarwinNotificationDetails(
-          presentAlert: true,
-          presentBadge: true,
-          presentSound: isUrgent,
-          interruptionLevel: isUrgent
-              ? InterruptionLevel.timeSensitive
-              : InterruptionLevel.active,
-        ),
-      ),
-      payload: stringifiedPayload,
+    unawaited(
+      _localPlugin
+          .show(
+            notificationIntId,
+            title,
+            body,
+            NotificationDetails(
+              android: AndroidNotificationDetails(
+                isUrgent ? _urgentChannelId : _generalChannelId,
+                isUrgent ? 'Важные уведомления' : 'Новости и обновления',
+                channelDescription: isUrgent
+                    ? 'Уведомления о новых заказах, выплатах и сообщениях'
+                    : 'Акции, поздравления и общие новости Klinciti',
+                icon: _androidNotificationIcon,
+                tag: cleanId,
+                color: _androidNotificationColor,
+                importance: isUrgent
+                    ? Importance.max
+                    : Importance.defaultImportance,
+                priority: isUrgent ? Priority.high : Priority.defaultPriority,
+                enableVibration: isUrgent,
+                playSound: true,
+              ),
+              iOS: DarwinNotificationDetails(
+                presentAlert: true,
+                presentBadge: true,
+                presentSound: isUrgent,
+                interruptionLevel: isUrgent
+                    ? InterruptionLevel.timeSensitive
+                    : InterruptionLevel.active,
+              ),
+            ),
+            payload: stringifiedPayload,
+          )
+          .catchError((Object e) {
+            log('⚠️ Failed to display local worker notification: $e');
+          }),
     );
   }
 
@@ -611,19 +650,22 @@ class NotificationService with WidgetsBindingObserver {
     final data = Map<String, dynamic>.from(message.data);
     if (!_matchesWorkerContext(data)) return;
 
-    final String? title =
-        message.notification?.title ?? data['title']?.toString();
-    final String? body = message.notification?.body ?? data['body']?.toString();
+    final title = _firstNonEmpty([message.notification?.title, data['title']]);
+    final body = _firstNonEmpty([message.notification?.body, data['body']]);
 
-    if ((title == null || title.isEmpty) && (body == null || body.isEmpty)) {
+    // Still refresh wallet / jobs / moderation state on silent data-only pushes
+    if (title == null && body == null) {
+      _refreshStateForEvent(data);
       return;
     }
 
-    final String sharedId =
-        data['notificationId']?.toString() ??
-        data['id']?.toString() ??
-        message.messageId ??
-        DateTime.now().millisecondsSinceEpoch.toString();
+    final sharedId =
+        _firstNonEmpty([
+          data['notificationId'],
+          data['id'],
+          message.messageId,
+        ]) ??
+        DateTime.now().microsecondsSinceEpoch.toString();
 
     _processIncomingNotification(
       id: sharedId,
@@ -642,17 +684,25 @@ class NotificationService with WidgetsBindingObserver {
       final nestedData = _decodeJsonMap(data['data']) ?? const {};
 
       final Map<String, dynamic> mergedPayload = {
-        if (data['notificationId'] != null)
-          'notificationId': data['notificationId'],
-        if (data['appContext'] != null) 'appContext': data['appContext'],
-        if (data['app_context'] != null) 'app_context': data['app_context'],
-        if (data['urgency'] != null) 'urgency': data['urgency'],
-        if (data['type'] != null) 'type': data['type'],
-        if (data['subType'] != null) 'subType': data['subType'],
-        if (data['sessionId'] != null) 'sessionId': data['sessionId'],
-        if (data['partnerId'] != null) 'partnerId': data['partnerId'],
-        if (data['jobId'] != null) 'jobId': data['jobId'],
-        if (data['url'] != null) 'url': data['url'],
+        for (final key in const [
+          'notificationId',
+          'appContext',
+          'app_context',
+          'urgency',
+          'type',
+          'subType',
+          'sessionId',
+          'chatSessionId',
+          'chat_session_id',
+          'chatId',
+          'partnerId',
+          'senderId',
+          'sender_id',
+          'jobId',
+          'orderId',
+          'url',
+        ])
+          if (data[key] != null) key: data[key],
       };
 
       nestedData.forEach((key, value) {
@@ -663,20 +713,23 @@ class NotificationService with WidgetsBindingObserver {
 
       if (!_matchesWorkerContext(mergedPayload)) return;
 
-      final String uniqueId =
-          mergedPayload['notificationId']?.toString() ??
-          data['notificationId']?.toString() ??
-          data['id']?.toString() ??
-          DateTime.now().millisecondsSinceEpoch.toString();
+      final uniqueId =
+          _firstNonEmpty([
+            mergedPayload['notificationId'],
+            data['notificationId'],
+            data['id'],
+          ]) ??
+          DateTime.now().microsecondsSinceEpoch.toString();
 
-      final String title =
-          data['title']?.toString() ??
-          mergedPayload['title']?.toString() ??
+      final title =
+          _firstNonEmpty([data['title'], mergedPayload['title']]) ??
           'Уведомление';
-      final String body =
-          data['body']?.toString() ??
-          data['message']?.toString() ??
-          mergedPayload['body']?.toString() ??
+      final body =
+          _firstNonEmpty([
+            data['body'],
+            data['message'],
+            mergedPayload['body'],
+          ]) ??
           '';
 
       _processIncomingNotification(
@@ -711,24 +764,22 @@ class NotificationService with WidgetsBindingObserver {
 
     final type = data['type']?.toString().trim().toUpperCase() ?? '';
     final subType = data['subType']?.toString().trim().toUpperCase() ?? '';
-    final sessionId =
-        (data['sessionId'] ??
-                data['chatSessionId'] ??
-                data['chat_session_id'] ??
-                data['chatId'])
-            ?.toString()
-            .trim();
-    final partnerId =
-        (data['partnerId'] ?? data['senderId'] ?? data['sender_id'])
-            ?.toString()
-            .trim();
-    final jobId = (data['jobId'] ?? data['orderId'])?.toString().trim();
+    final sessionId = _firstNonEmpty([
+      data['sessionId'],
+      data['chatSessionId'],
+      data['chat_session_id'],
+      data['chatId'],
+    ]);
+    final partnerId = _firstNonEmpty([
+      data['partnerId'],
+      data['senderId'],
+      data['sender_id'],
+    ]);
+    final jobId = _firstNonEmpty([data['jobId'], data['orderId']]);
     final rawUrl = data['url']?.toString().trim() ?? '';
 
     // 1. Review Events -> Jump straight into JobDetailScreen review section
-    if (_reviewSubTypes.contains(subType) &&
-        jobId != null &&
-        jobId.isNotEmpty) {
+    if (_reviewSubTypes.contains(subType) && jobId != null) {
       context.push('${AppRoutes.jobDetail}/$jobId');
       return;
     }
@@ -756,27 +807,31 @@ class NotificationService with WidgetsBindingObserver {
     }
 
     // 5. Direct Chat Room Navigation
-    if (sessionId != null && sessionId.isNotEmpty) {
+    if (sessionId != null) {
       final uri = Uri(
         path: '${AppRoutes.chatDetail}/$sessionId',
-        queryParameters: {
-          if (partnerId != null && partnerId.isNotEmpty) 'partnerId': partnerId,
-        },
+        queryParameters: {if (partnerId != null) 'partnerId': partnerId},
       );
       context.push(uri.toString());
       return;
     }
 
     // 6. Direct Job Detail Navigation
-    if (jobId != null && jobId.isNotEmpty) {
+    if (jobId != null) {
       context.push('${AppRoutes.jobDetail}/$jobId');
       return;
     }
 
-    // 7. Parse backend `url` field safely via Uri (never push shell-branch routes)
+    // 7. Parse backend `url` field safely via Uri (never push shell-branch routes or full http URLs)
     if (rawUrl.isNotEmpty) {
       final parsedUri = Uri.tryParse(rawUrl);
-      final path = parsedUri?.path ?? rawUrl;
+      final path = (parsedUri != null && parsedUri.path.isNotEmpty)
+          ? parsedUri.path
+          : rawUrl;
+      final querySuffix = (parsedUri != null && parsedUri.hasQuery)
+          ? '?${parsedUri.query}'
+          : '';
+      final safeTarget = '$path$querySuffix';
       final segments = parsedUri?.pathSegments ?? const <String>[];
 
       if (path == AppRoutes.support || path == '/support') {
@@ -796,7 +851,7 @@ class NotificationService with WidgetsBindingObserver {
         return;
       }
       if (path.startsWith(AppRoutes.jobList)) {
-        context.push(rawUrl);
+        context.push(safeTarget);
         return;
       }
       if (path.startsWith('${AppRoutes.jobDetail}/') && segments.length >= 3) {
@@ -812,7 +867,7 @@ class NotificationService with WidgetsBindingObserver {
         return;
       }
       if (path.startsWith('${AppRoutes.chatDetail}/') && segments.length >= 3) {
-        context.push(rawUrl);
+        context.push(safeTarget);
         return;
       }
       if (segments.length >= 2 && segments[0] == 'chat') {

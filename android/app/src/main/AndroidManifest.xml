@@ -1,15 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- ====================================================================== -->
-    <!-- PERMISSIONS REQUIRED BY THE WORKER APP                                 -->
-    <!-- ====================================================================== -->
-
     <!-- Network communication with backend & Firebase -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Camera capture for KYC documents, job completion photos & chat -->
+    <!-- Camera capture for KYC & job photos (hardware marked optional below) -->
     <uses-permission android:name="android.permission.CAMERA" />
 
     <!-- Legacy gallery access ONLY on Android 12 (API 32) and below.
@@ -18,12 +14,16 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
-    <!-- Block transitive plugins from injecting broad media permissions -->
+    <!-- Block transitive plugins from injecting broad media permissions
+         that trigger Google Play Photo/Video policy rejection -->
     <uses-permission
         android:name="android.permission.READ_MEDIA_IMAGES"
         tools:node="remove" />
     <uses-permission
         android:name="android.permission.READ_MEDIA_VIDEO"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
         tools:node="remove" />
 
     <!-- Heads-up Push Notifications (Android 13+) & vibration -->
@@ -36,27 +36,24 @@
         android:required="false" />
 
     <application
-        android:label="Klinciti Партнер"
+        android:label="Klinciti Партнёр"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/launcher_icon"
         android:allowBackup="false"
-        android:usesCleartextTraffic="false">
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config">
 
-        <!-- ============================================================== -->
-        <!-- FIREBASE CLOUD MESSAGING CONFIGURATION                         -->
-        <!-- ============================================================== -->
-
-        <!-- TODO: Replace with monochrome white drawable (@drawable/ic_stat_klinciti) before Play Store release -->
+        <!-- Monochrome FCM icon, brand tint & urgent channel -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
-            android:resource="@mipmap/ic_launcher" />
+            android:resource="@drawable/ic_stat_klinciti" />
 
-        <!-- Brand accent tint for Android notification shade (requires res/values/colors.xml) -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_color"
-            android:resource="@color/notification_accent" />
+            android:resource="@color/klinciti_notification_accent" />
 
-        <!-- Matches backend FCM_CHANNELS.URGENT & NotificationService._urgentChannelId -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="klinciti_high_priority" />
@@ -97,7 +94,7 @@
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
-        <!-- Phone dialer for calling customers (Android 11+ package visibility) -->
+        <!-- Phone dialer for calling customers & support (Android 11+ package visibility) -->
         <intent>
             <action android:name="android.intent.action.DIAL" />
             <data android:scheme="tel" />
@@ -106,7 +103,12 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="tel" />
         </intent>
-        <!-- External browser & Custom Tabs for T-Bank card linking & commission payment -->
+        <!-- External maps / navigation for job addresses -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="geo" />
+        </intent>
+        <!-- External browser & Custom Tabs for T-Bank checkout & card linking -->
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />

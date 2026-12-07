@@ -3,16 +3,16 @@ import 'dart:developer';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
 import '../network/api_client.dart';
+import '../utils/device_metadata.dart';
 
 typedef SocketEventCallback = void Function(dynamic data);
 
 final socketServiceProvider = Provider<SocketService>((ref) {
-  final storage = ref.watch(secureStorageProvider);
-  final service = SocketService(storage);
+  final apiClient = ref.watch(apiClientProvider);
+  final service = SocketService(apiClient);
   ref.onDispose(service.dispose);
   return service;
 });
@@ -20,11 +20,12 @@ final socketServiceProvider = Provider<SocketService>((ref) {
 class SocketService {
   static const String _envSocketUrl = String.fromEnvironment('SOCKET_URL');
   static const Set<String> _ephemeralEvents = {'typing', 'stop_typing'};
+  static final RegExp _authStatusRegex = RegExp(r'\b(401|403)\b');
 
   io.Socket? _socket;
-  final FlutterSecureStorage _storage;
+  final ApiClient _apiClient;
 
-  SocketService(this._storage);
+  SocketService(this._apiClient);
 
   // Persistent listener registry so long-lived services (e.g. NotificationService)
   // automatically reattach after disconnect/reconnect or account switches.
@@ -37,6 +38,7 @@ class SocketService {
   String? _activeToken;
   bool _isConnecting = false;
   bool _isDisposed = false;
+  bool? _lastEmittedConnected;
   int _connectionEpoch = 0;
 
   bool get isConnected => _socket?.connected ?? false;
@@ -83,24 +85,23 @@ class SocketService {
 
   Future<String?> _readToken() async {
     try {
-      return await _storage.read(key: StorageKeys.jwtToken);
+      return await _apiClient.getToken();
     } catch (e) {
-      _debugLog('⚠️ Failed to read JWT from secure storage: $e');
+      _debugLog('⚠️ Failed to read JWT from ApiClient: $e');
       return null;
     }
   }
 
   bool _isAuthRejection(dynamic err) {
     final msg = err?.toString().toLowerCase() ?? '';
-    return msg.contains('401') ||
-        msg.contains('403') ||
+    return _authStatusRegex.hasMatch(msg) ||
         msg.contains('unauthorized') ||
         msg.contains('forbidden') ||
         msg.contains('appcontext') ||
         msg.contains('activerole') ||
-        msg.contains('jwt') ||
         msg.contains('invalid token') ||
-        msg.contains('expired');
+        msg.contains('jwt expired') ||
+        msg.contains('token expired');
   }
 
   Future<void> connect(String userId) async {
@@ -116,7 +117,7 @@ class SocketService {
       return;
     }
 
-    // Already connected (or connecting) for this exact user AND exact JWT
+    // Already connected or mid-handshake for this exact user AND exact JWT
     if (_currentUserId == trimmedUserId &&
         _activeToken == token &&
         (_socket?.connected == true || _isConnecting)) {
@@ -138,6 +139,7 @@ class SocketService {
       final socketUrl = _resolveSocketUrl();
       if (socketUrl == null || _isDisposed || epoch != _connectionEpoch) {
         if (epoch == _connectionEpoch) {
+          _isConnecting = false;
           _currentUserId = null;
           _activeToken = null;
           _emitConnectionState(false);
@@ -145,7 +147,21 @@ class SocketService {
         return;
       }
 
-      final options = io.OptionBuilder()
+      final extraHeaders = <String, dynamic>{'X-App-Context': kAppContext};
+      if (!kIsWeb) {
+        try {
+          extraHeaders.addAll(await DeviceMetadata.getHeaders());
+        } catch (_) {}
+      }
+
+      if (_isDisposed || epoch != _connectionEpoch) {
+        if (epoch == _connectionEpoch) {
+          _isConnecting = false;
+        }
+        return;
+      }
+
+      final optionBuilder = io.OptionBuilder()
           .setPath('/socket.io')
           .setTransports(['websocket'])
           .setTimeout(15000)
@@ -153,10 +169,14 @@ class SocketService {
           .setReconnectionAttempts(99999)
           .setReconnectionDelay(1000)
           .setReconnectionDelayMax(30000)
-          .setExtraHeaders({'X-App-Context': kAppContext})
           .setAuth(_buildAuthPayload(token, trimmedUserId))
-          .disableAutoConnect()
-          .build();
+          .disableAutoConnect();
+
+      if (!kIsWeb) {
+        optionBuilder.setExtraHeaders(extraHeaders);
+      }
+
+      final options = optionBuilder.build();
 
       // Force a fresh Manager per login & add reconnect jitter to avoid VPS storms
       options['forceNew'] = true;
@@ -174,18 +194,21 @@ class SocketService {
 
       socket.onConnect((_) {
         if (epoch != _connectionEpoch) return;
+        _isConnecting = false;
         _debugLog('✅ Socket Connected to $socketUrl (ID: ${socket.id})');
         _emitConnectionState(true);
       });
 
       socket.onDisconnect((_) {
         if (epoch != _connectionEpoch) return;
+        _isConnecting = false;
         _debugLog('⚠️ Socket Disconnected');
         _emitConnectionState(false);
       });
 
       socket.onReconnect((attempt) {
         if (epoch != _connectionEpoch) return;
+        _isConnecting = false;
         _debugLog('🔄 Socket Reconnected after $attempt attempts');
         _emitConnectionState(true);
       });
@@ -210,6 +233,7 @@ class SocketService {
 
       socket.onConnectError((err) {
         if (epoch != _connectionEpoch) return;
+        _isConnecting = false;
         _debugLog('❌ Socket Connection Error: $err');
         _emitConnectionState(false);
 
@@ -231,10 +255,12 @@ class SocketService {
       });
 
       socket.connect();
-    } finally {
+    } catch (e) {
       if (epoch == _connectionEpoch) {
         _isConnecting = false;
+        _emitConnectionState(false);
       }
+      _debugLog('❌ Unexpected Socket init error: $e');
     }
   }
 
@@ -310,9 +336,10 @@ class SocketService {
   }
 
   void _emitConnectionState(bool connected) {
-    if (!_isDisposed && !_connectionController.isClosed) {
-      _connectionController.add(connected);
-    }
+    if (_isDisposed || _connectionController.isClosed) return;
+    if (_lastEmittedConnected == connected) return;
+    _lastEmittedConnected = connected;
+    _connectionController.add(connected);
   }
 
   void dispose() {

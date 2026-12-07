@@ -27,6 +27,7 @@ class UploaderService {
   /// Dedicated unauthenticated Dio client for direct MinIO/S3 PUT uploads
   /// (never attaches Klinciti JWT headers; reuses TLS connections).
   final Dio _uploadDio;
+  bool _isDisposed = false;
 
   UploaderService(this._apiClient)
     : _uploadDio = Dio(
@@ -34,10 +35,13 @@ class UploaderService {
           connectTimeout: const Duration(seconds: 20),
           sendTimeout: const Duration(seconds: 120),
           receiveTimeout: const Duration(seconds: 60),
+          responseType: ResponseType.plain,
         ),
       );
 
   void dispose() {
+    if (_isDisposed) return;
+    _isDisposed = true;
     _uploadDio.close(force: true);
   }
 
@@ -51,13 +55,24 @@ class UploaderService {
     String imageContext =
         'profile', // 'profile', 'avatar', 'kyc', 'jobs', 'banner', 'chats'
     bool isGetRequest = false,
+    ProgressCallback? onSendProgress,
+    CancelToken? cancelToken,
   }) async {
+    if (_isDisposed) {
+      throw ApiException('Сервис загрузки недоступен');
+    }
+
     File fileToUpload = file;
     File? tempCompressedFile;
 
     try {
       if (!await file.exists()) {
         throw ApiException('Выбранный файл не найден');
+      }
+
+      final originalLength = await file.length();
+      if (originalLength <= 0) {
+        throw ApiException('Файл пуст и не может быть загружен');
       }
 
       final originalName = _sanitizeFileName(p.basename(file.path));
@@ -120,7 +135,7 @@ class UploaderService {
         }
       }
 
-      // 2. Validate file size before requesting a presigned URL
+      // 2. Validate final file size before requesting a presigned URL
       final fileLength = await fileToUpload.length();
       if (fileLength <= 0) {
         throw ApiException('Файл пуст и не может быть загружен');
@@ -136,8 +151,16 @@ class UploaderService {
       };
 
       final Response<dynamic> presignedResponse = isGetRequest
-          ? await _apiClient.dio.get(endpoint, queryParameters: requestBody)
-          : await _apiClient.dio.post(endpoint, data: requestBody);
+          ? await _apiClient.dio.get(
+              endpoint,
+              queryParameters: requestBody,
+              cancelToken: cancelToken,
+            )
+          : await _apiClient.dio.post(
+              endpoint,
+              data: requestBody,
+              cancelToken: cancelToken,
+            );
 
       final rawBody = presignedResponse.data is Map
           ? Map<String, dynamic>.from(presignedResponse.data as Map)
@@ -160,23 +183,69 @@ class UploaderService {
         throw ApiException('Сервер не вернул ссылку для загрузки файла');
       }
 
-      if (kReleaseMode && !uploadUrl.startsWith('https://')) {
+      final parsedUploadUri = Uri.tryParse(uploadUrl);
+      if (parsedUploadUri == null || !parsedUploadUri.hasScheme) {
+        throw ApiException('Некорректный адрес хранилища для загрузки');
+      }
+
+      if (kReleaseMode && parsedUploadUri.scheme.toLowerCase() != 'https') {
         throw ApiException('Небезопасный URL хранилища в production-сборке');
       }
 
-      // 4. Stream file directly to Cloud Storage via unauthenticated PUT
-      final uploadResult = await _uploadDio.put<dynamic>(
-        uploadUrl,
-        data: fileToUpload.openRead(),
-        options: Options(
-          contentType: mimeType,
-          headers: {Headers.contentLengthHeader: fileLength},
-        ),
-      );
+      if (_isDisposed) {
+        throw ApiException('Загрузка отменена');
+      }
 
-      final statusCode = uploadResult.statusCode ?? 0;
-      if (statusCode < 200 || statusCode >= 300) {
-        throw ApiException('Ошибка хранилища при загрузке файла ($statusCode)');
+      // 4. Stream file directly to Cloud Storage via unauthenticated PUT
+      try {
+        final uploadResult = await _uploadDio.put<String>(
+          uploadUrl,
+          data: fileToUpload.openRead(),
+          cancelToken: cancelToken,
+          onSendProgress: onSendProgress,
+          options: Options(
+            contentType: mimeType,
+            responseType: ResponseType.plain,
+            headers: {Headers.contentLengthHeader: fileLength},
+          ),
+        );
+
+        final statusCode = uploadResult.statusCode ?? 0;
+        if (statusCode < 200 || statusCode >= 300) {
+          throw ApiException(
+            'Ошибка хранилища при загрузке файла ($statusCode)',
+            statusCode: statusCode,
+          );
+        }
+      } on DioException catch (e) {
+        if (kDebugMode) {
+          log(
+            'MinIO/S3 PUT failed (${e.response?.statusCode}): ${e.response?.data ?? e.message}',
+            name: 'UploaderService',
+          );
+        }
+        if (e.type == DioExceptionType.cancel) {
+          throw ApiException('Загрузка файла отменена');
+        }
+        if (e.type == DioExceptionType.connectionTimeout ||
+            e.type == DioExceptionType.sendTimeout ||
+            e.type == DioExceptionType.receiveTimeout) {
+          throw ApiException(
+            'Превышено время ожидания загрузки. Проверьте интернет и попробуйте снова.',
+          );
+        }
+        if (e.type == DioExceptionType.connectionError) {
+          throw ApiException(
+            'Нет соединения с сервером хранения. Проверьте интернет.',
+          );
+        }
+        final code = e.response?.statusCode;
+        throw ApiException(
+          code == 403
+              ? 'Срок действия ссылки загрузки истёк. Попробуйте ещё раз.'
+              : 'Не удалось загрузить файл в облачное хранилище. Попробуйте ещё раз.',
+          statusCode: code,
+        );
       }
 
       return publicUrl;
@@ -185,7 +254,7 @@ class UploaderService {
     } on DioException catch (e) {
       if (kDebugMode) {
         log(
-          'MinIO/API upload DioException (${e.response?.statusCode}): ${e.response?.data ?? e.message}',
+          'Presign API DioException (${e.response?.statusCode}): ${e.response?.data ?? e.message}',
           name: 'UploaderService',
         );
       }
@@ -194,7 +263,7 @@ class UploaderService {
       if (kDebugMode) {
         log('Upload failed: $e', name: 'UploaderService');
       }
-      throw ApiException('Не удалось загрузить файл. Попробуйте еще раз.');
+      throw ApiException('Не удалось загрузить файл. Попробуйте ещё раз.');
     } finally {
       // Always clean up temporary compressed files, even when uploads fail
       if (tempCompressedFile != null && tempCompressedFile.path != file.path) {
