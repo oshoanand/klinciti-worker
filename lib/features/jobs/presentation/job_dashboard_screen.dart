@@ -26,7 +26,49 @@ class JobDashboardScreen extends ConsumerWidget {
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
+      // appBar: AppBar(
+      //   title: const Text(
+      //     'Мои задания',
+      //     maxLines: 1,
+      //     overflow: TextOverflow.ellipsis,
+      //     style: TextStyle(
+      //       fontWeight: FontWeight.bold,
+      //       color: Color(0xFF0F172A),
+      //     ),
+      //   ),
+      //   backgroundColor: Colors.white,
+      //   surfaceTintColor: Colors.white,
+      //   elevation: 0,
+      //   automaticallyImplyLeading: false,
+      //   actions: [
+      //     IconButton(
+      //       icon: const Icon(
+      //         LucideIcons.wallet,
+      //         size: 20,
+      //         color: Color(0xFF0F172A),
+      //       ),
+      //       tooltip: 'Кошелек и комиссии',
+      //       onPressed: () => context.push(AppRoutes.workerWallet),
+      //     ),
+      //     IconButton(
+      //       icon: const Icon(
+      //         LucideIcons.refresh_cw,
+      //         size: 20,
+      //         color: Color(0xFF0F172A),
+      //       ),
+      //       tooltip: 'Обновить',
+      //       onPressed: () => _safeRefresh(ref),
+      //     ),
+      //   ],
+      // ),
+
       appBar: AppBar(
+        centerTitle: false,
+        titleSpacing: 20,
+        automaticallyImplyLeading: false,
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
+        elevation: 0,
         title: const Text(
           'Мои задания',
           maxLines: 1,
@@ -36,10 +78,6 @@ class JobDashboardScreen extends ConsumerWidget {
             color: Color(0xFF0F172A),
           ),
         ),
-        backgroundColor: Colors.white,
-        surfaceTintColor: Colors.white,
-        elevation: 0,
-        automaticallyImplyLeading: false,
         actions: [
           IconButton(
             icon: const Icon(
@@ -59,8 +97,10 @@ class JobDashboardScreen extends ConsumerWidget {
             tooltip: 'Обновить',
             onPressed: () => _safeRefresh(ref),
           ),
+          const SizedBox(width: 8),
         ],
       ),
+
       body: RefreshIndicator(
         color: const Color(0xFF0F172A),
         onRefresh: () => _safeRefresh(ref),

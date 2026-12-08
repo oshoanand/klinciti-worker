@@ -19,8 +19,6 @@ enum AuthMode {
   resetPassword,
 }
 
-enum IdentifierInputType { phone, email }
-
 class AuthScreen extends ConsumerStatefulWidget {
   const AuthScreen({super.key});
 
@@ -31,27 +29,40 @@ class AuthScreen extends ConsumerStatefulWidget {
 class _AuthScreenState extends ConsumerState<AuthScreen> {
   static const Color _inkPrimary = Color(0xFF0F172A);
   static const Color _inkSecondary = Color(0xFF64748B);
-  static const Color _surfaceCanvas = Color(0xFFF1F5F9);
+  static const Color _surfaceSubtle = Color(0xFFF8FAFC);
+  static const Color _surfaceMuted = Color(0xFFF1F5F9);
   static const Color _borderSubtle = Color(0xFFE2E8F0);
+  static const Color _borderStrong = Color(0xFFCBD5E1);
   static const Color _brandKlin = Color(0xFFF59E0B);
-  static const Color _brandCiti = Color(0xFF22C55E);
+  static const Color _brandCiti = Color(0xFF16A34A);
   static const Color _accentEmerald = Color(0xFF16A34A);
+  static const Color _dangerRed = Color(0xFFDC2626);
+
+  static final RegExp _ruPhoneDigitsRegex = RegExp(r'^[78]\d{10}$');
+  static final RegExp _allowedPhoneCharsRegex = RegExp(r'^[\d+\-()\s]+$');
+  static final RegExp _emailLocalRegex = RegExp(
+    r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$",
+  );
+  static final RegExp _emailDomainRegex = RegExp(
+    r'^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$',
+  );
+  static final RegExp _emailTldRegex = RegExp(r'^[a-zA-Z]{2,}$');
 
   final _formKey = GlobalKey<FormState>();
 
-  // Controllers
+  // Controllers & Focus
   final _idController = TextEditingController();
   final _passwordController = TextEditingController();
   final _firstNameController = TextEditingController();
   final _lastNameController = TextEditingController();
   final _middleNameController = TextEditingController();
   final _otpController = TextEditingController();
+  final _otpFocusNode = FocusNode();
   final _newPasswordController = TextEditingController();
   final _confirmNewPasswordController = TextEditingController();
 
   // State
   AuthMode _mode = AuthMode.login;
-  IdentifierInputType _inputType = IdentifierInputType.phone;
 
   // Strictly 'AUTH', 'REGISTER', or 'RESET' to match backend Zod enum
   String _otpContext = 'AUTH';
@@ -59,6 +70,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   // Preserves normalized identifier, verified OTP, and in-memory password for role upgrade
   String _activeIdentifier = '';
   String _verifiedOtp = '';
+  String _lastAutoSubmittedOtp = '';
   String _pendingUpgradePassword = '';
   bool _isRoleUpgradeFlow = false;
 
@@ -77,10 +89,25 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   bool _isResendingOtp = false;
 
   @override
+  void initState() {
+    super.initState();
+    _otpFocusNode.addListener(_onOtpFocusChanged);
+  }
+
+  void _onOtpFocusChanged() {
+    if (mounted && _mode == AuthMode.verifyOtp) {
+      setState(() {});
+    }
+  }
+
+  @override
   void dispose() {
     _pendingUpgradePassword = '';
     _verifiedOtp = '';
+    _lastAutoSubmittedOtp = '';
     _resendTimer?.cancel();
+    _otpFocusNode.removeListener(_onOtpFocusChanged);
+    _otpFocusNode.dispose();
     _idController.dispose();
     _passwordController.dispose();
     _firstNameController.dispose();
@@ -123,12 +150,21 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       _showTermsError = false;
       _isLoading = false;
 
-      if (newMode == AuthMode.verifyOtp) {
+      if (newMode == AuthMode.register) {
+        // Clear any email previously typed on Login before showing phone-only Register
+        final currentInput = _idController.text.trim();
+        if (currentInput.isNotEmpty &&
+            !_allowedPhoneCharsRegex.hasMatch(currentInput)) {
+          _idController.clear();
+        }
+      } else if (newMode == AuthMode.verifyOtp) {
         _otpController.clear();
+        _lastAutoSubmittedOtp = '';
       } else if (newMode == AuthMode.login) {
         _newPasswordController.clear();
         _confirmNewPasswordController.clear();
         _verifiedOtp = '';
+        _lastAutoSubmittedOtp = '';
         _pendingUpgradePassword = '';
         _isRoleUpgradeFlow = false;
       } else if (newMode != AuthMode.activateWorker &&
@@ -139,6 +175,11 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
 
     if (newMode == AuthMode.verifyOtp) {
       _startResendTimer();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _mode == AuthMode.verifyOtp) {
+          _otpFocusNode.requestFocus();
+        }
+      });
     } else {
       _resendTimer?.cancel();
     }
@@ -184,31 +225,83 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   }
 
   // ==========================================
-  // VALIDATORS (Matching Backend Zod Rules)
+  // VALIDATORS (Strict Russian Mobile & Email)
   // ==========================================
-  String? _validateIdentifier(String? value) {
-    final text = value?.trim() ?? '';
-    if (text.isEmpty) {
-      return _inputType == IdentifierInputType.phone
-          ? 'Введите номер телефона'
-          : 'Введите адрес электронной почты';
+  bool _isValidEmail(String value) {
+    final email = value.trim();
+    if (email.isEmpty || email.length > 254 || email.contains(' ')) {
+      return false;
     }
 
-    if (_inputType == IdentifierInputType.email || text.contains('@')) {
-      final emailRegex = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$');
-      if (!emailRegex.hasMatch(text)) {
-        return 'Введите корректный Email (например: name@mail.ru)';
+    final parts = email.split('@');
+    if (parts.length != 2) return false;
+
+    final local = parts[0];
+    final domain = parts[1];
+    if (local.isEmpty ||
+        local.length > 64 ||
+        domain.isEmpty ||
+        domain.length > 253) {
+      return false;
+    }
+
+    if (local.startsWith('.') ||
+        local.endsWith('.') ||
+        local.contains('..') ||
+        domain.startsWith('.') ||
+        domain.endsWith('.') ||
+        domain.contains('..')) {
+      return false;
+    }
+
+    final tld = domain.split('.').last;
+    return _emailLocalRegex.hasMatch(local) &&
+        _emailDomainRegex.hasMatch(domain) &&
+        _emailTldRegex.hasMatch(tld);
+  }
+
+  /// Validates a Russian mobile number strictly: starts with 7 or 8 followed by exact 10 digits.
+  String? _validateRussianPhone(String? value) {
+    final text = value?.trim() ?? '';
+    if (text.isEmpty) {
+      return 'Введите номер телефона';
+    }
+    if (!_allowedPhoneCharsRegex.hasMatch(text)) {
+      return 'Введите корректный номер телефона';
+    }
+    final digits = text.replaceAll(RegExp(r'\D'), '');
+    if (!_ruPhoneDigitsRegex.hasMatch(digits)) {
+      return 'Номер должен начинаться с 7 или 8 и содержать 11 цифр';
+    }
+    return null;
+  }
+
+  /// Validates either a Russian mobile number (7/8 + 10 digits) or an Email address.
+  String? _validatePhoneOrEmail(String? value) {
+    final text = value?.trim() ?? '';
+    if (text.isEmpty) {
+      return 'Введите номер телефона или Электронная почта';
+    }
+
+    final bool looksLikeEmail =
+        text.contains('@') || RegExp(r'[a-zA-Zа-яА-ЯёЁ]').hasMatch(text);
+
+    if (looksLikeEmail) {
+      if (!_isValidEmail(text)) {
+        return 'Введите корректный Электронная почта (например: name@mail.ru)';
       }
       return null;
     }
 
-    final digits = text.replaceAll(RegExp(r'\D'), '');
-    if (digits.length == 10) return null;
-    if (digits.length == 11 &&
-        (digits.startsWith('7') || digits.startsWith('8'))) {
-      return null;
+    if (!_allowedPhoneCharsRegex.hasMatch(text)) {
+      return 'Введите корректный номер телефона или Электронная почта';
     }
-    return 'Введите 11 цифр номера (начинается с 7 или 8)';
+
+    final digits = text.replaceAll(RegExp(r'\D'), '');
+    if (!_ruPhoneDigitsRegex.hasMatch(digits)) {
+      return 'Номер должен начинаться с 7 или 8 и содержать 11 цифр';
+    }
+    return null;
   }
 
   String? _validatePassword(String? value, {bool strict = false}) {
@@ -251,11 +344,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
 
   String? _validateOtp(String? value) {
     final text = value?.trim() ?? '';
-    if (text.isEmpty) return 'Введите код из сообщения';
-    if (_otpContext == 'RESET' && text.length != 6) {
-      return 'Код должен содержать 6 цифр';
-    }
-    if (text.length < 4) return 'Код должен содержать минимум 4 цифры';
+    if (text.isEmpty) return 'Введите 6-значный код из сообщения';
+    if (text.length != 6) return 'Введите все 6 цифр кода';
     return null;
   }
 
@@ -482,7 +572,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               .normalizeIdentifier(_idController.text);
 
     if (targetId.isEmpty) {
-      _showError('Не удалось определить номер телефона или Email.');
+      _showError('Не удалось определить номер телефона или Электронная почта.');
       return;
     }
 
@@ -527,7 +617,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               .normalizeIdentifier(_idController.text);
 
     if (targetId.isEmpty) {
-      _showError('Не удалось определить номер телефона или Email.');
+      _showError('Не удалось определить номер телефона или Электронная почта.');
       return;
     }
 
@@ -542,7 +632,10 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           .resendOtp(identifier: targetId, contextStr: _otpContext);
 
       if (!mounted) return;
+      _otpController.clear();
+      _lastAutoSubmittedOtp = '';
       _startResendTimer(res.cooldownSeconds);
+      _otpFocusNode.requestFocus();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(res.message),
@@ -647,24 +740,28 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   // ==========================================
   // FORM DECORATION & HELPER WIDGETS
   // ==========================================
-  InputDecoration _modernInputDecoration({
+  InputDecoration _flatInputDecoration({
     required String label,
     String? hint,
+    String? helperText,
     required IconData prefixIcon,
     Widget? suffixIcon,
   }) {
     return InputDecoration(
       labelText: label,
       hintText: hint,
+      helperText: helperText,
+      helperMaxLines: 2,
+      errorMaxLines: 2,
       prefixIcon: Padding(
         padding: const EdgeInsets.only(left: 14, right: 10),
-        child: Icon(prefixIcon, size: 19, color: _inkSecondary),
+        child: Icon(prefixIcon, size: 18, color: _inkSecondary),
       ),
       prefixIconConstraints: const BoxConstraints(minWidth: 44, minHeight: 44),
       suffixIcon: suffixIcon,
       filled: true,
-      fillColor: const Color(0xFFF8FAFC),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+      fillColor: _surfaceSubtle,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 15),
       labelStyle: const TextStyle(
         color: _inkSecondary,
         fontSize: 14,
@@ -675,73 +772,88 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         fontSize: 13.5,
         fontWeight: FontWeight.w600,
       ),
-      hintStyle: TextStyle(color: Colors.grey.shade400, fontSize: 14),
+      hintStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 14),
+      helperStyle: const TextStyle(color: _inkSecondary, fontSize: 12),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         borderSide: const BorderSide(color: _borderSubtle),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         borderSide: const BorderSide(color: _borderSubtle),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: _inkPrimary, width: 1.6),
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: _inkPrimary, width: 1.5),
       ),
       errorBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         borderSide: const BorderSide(color: Color(0xFFEF4444)),
       ),
       focusedErrorBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: Color(0xFFEF4444), width: 1.6),
+        borderRadius: BorderRadius.circular(12),
+        borderSide: const BorderSide(color: Color(0xFFEF4444), width: 1.5),
       ),
     );
   }
 
-  Widget _buildBrandWordmark() {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
+  Widget _buildMinimalBackground() {
+    return Stack(
       children: [
-        const Text.rich(
-          TextSpan(
-            children: [
-              TextSpan(
-                text: 'Klin',
-                style: TextStyle(
-                  color: _brandKlin,
-                  fontSize: 23,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: -0.6,
-                ),
+        // Clean alabaster-to-cool-slate canvas
+        const Positioned.fill(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color(0xFFFFFFFF),
+                  Color(0xFFF8FAFC),
+                  Color(0xFFF3F6FA),
+                ],
+                stops: [0.0, 0.55, 1.0],
               ),
-              TextSpan(
-                text: 'citi',
-                style: TextStyle(
-                  color: _brandCiti,
-                  fontSize: 23,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: -0.6,
-                ),
-              ),
-            ],
+            ),
           ),
         ),
-        const SizedBox(width: 8),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-          decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.1),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+        // Subtle feathered emerald light wash (top-right)
+        Positioned(
+          top: -130,
+          right: -90,
+          child: IgnorePointer(
+            child: Container(
+              width: 340,
+              height: 340,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: RadialGradient(
+                  colors: [
+                    _brandCiti.withValues(alpha: 0.08),
+                    _brandCiti.withValues(alpha: 0.0),
+                  ],
+                ),
+              ),
+            ),
           ),
-          child: const Text(
-            'ПАРТНЁР',
-            style: TextStyle(
-              color: Color(0xFFE2E8F0),
-              fontSize: 10,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 0.9,
+        ),
+        // Subtle feathered amber light wash (top-left)
+        Positioned(
+          top: -90,
+          left: -120,
+          child: IgnorePointer(
+            child: Container(
+              width: 300,
+              height: 300,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: RadialGradient(
+                  colors: [
+                    _brandKlin.withValues(alpha: 0.07),
+                    _brandKlin.withValues(alpha: 0.0),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -749,119 +861,270 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     );
   }
 
-  Widget _buildIdentifierTypeToggle() {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: _surfaceCanvas,
-        borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: _borderSubtle),
-      ),
-      child: Row(
-        children: [
-          _buildToggleTab(
-            type: IdentifierInputType.phone,
-            icon: LucideIcons.phone,
-            label: 'Телефон',
-          ),
-          _buildToggleTab(
-            type: IdentifierInputType.email,
-            icon: LucideIcons.mail,
-            label: 'Email',
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildToggleTab({
-    required IdentifierInputType type,
+  Widget _buildTopNavButton({
     required IconData icon,
-    required String label,
+    required String tooltip,
+    required VoidCallback onPressed,
   }) {
-    final isSelected = _inputType == type;
-    return Expanded(
-      child: GestureDetector(
-        onTap: _isLoading
-            ? null
-            : () {
-                if (_inputType != type) {
-                  _formKey.currentState?.reset();
-                  setState(() {
-                    _inputType = type;
-                    _idController.clear();
-                    _errorMessage = null;
-                  });
-                }
-              },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          decoration: BoxDecoration(
-            color: isSelected ? Colors.white : Colors.transparent,
-            borderRadius: BorderRadius.circular(10),
-            boxShadow: isSelected
-                ? [
-                    BoxShadow(
-                      color: _inkPrimary.withValues(alpha: 0.06),
-                      blurRadius: 8,
-                      offset: const Offset(0, 2),
-                    ),
-                  ]
-                : null,
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                icon,
-                size: 16,
-                color: isSelected ? _inkPrimary : _inkSecondary,
-              ),
-              const SizedBox(width: 8),
-              Text(
-                label,
-                style: TextStyle(
-                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                  fontSize: 13.5,
-                  color: isSelected ? _inkPrimary : _inkSecondary,
-                ),
-              ),
-            ],
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: Colors.white,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: _borderSubtle),
+        ),
+        child: InkWell(
+          onTap: onPressed,
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Icon(icon, color: _inkPrimary, size: 19),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildIdentifierField({bool submitOnDone = false}) {
-    final isPhone = _inputType == IdentifierInputType.phone;
+  /// Unified Phone-or-Email input for Login and Forgot Password (no manual switcher).
+  Widget _buildUnifiedIdentifierField({bool submitOnDone = false}) {
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _idController,
+      builder: (context, value, _) {
+        final text = value.text.trim();
+        final isEmailInput =
+            text.contains('@') || RegExp(r'[a-zA-Zа-яА-ЯёЁ]').hasMatch(text);
+
+        return TextFormField(
+          controller: _idController,
+          enabled: !_isLoading,
+          keyboardType: TextInputType.emailAddress,
+          textInputAction: submitOnDone
+              ? TextInputAction.done
+              : TextInputAction.next,
+          autofillHints: const [
+            AutofillHints.username,
+            AutofillHints.email,
+            AutofillHints.telephoneNumber,
+          ],
+          autocorrect: false,
+          onFieldSubmitted: submitOnDone ? (_) => _getSubmitAction()() : null,
+          decoration: _flatInputDecoration(
+            label: 'Телефон или Электронная почта',
+            hint: '70000000000 или partner@mail.ru',
+            prefixIcon: isEmailInput ? LucideIcons.mail : LucideIcons.phone,
+          ),
+          validator: _validatePhoneOrEmail,
+        );
+      },
+    );
+  }
+
+  /// Phone-only input for Registration (email can be added later in ProfileEditScreen).
+  Widget _buildRegisterPhoneField() {
     return TextFormField(
       controller: _idController,
       enabled: !_isLoading,
-      keyboardType: isPhone ? TextInputType.phone : TextInputType.emailAddress,
-      textInputAction: submitOnDone
-          ? TextInputAction.done
-          : TextInputAction.next,
-      autofillHints: [
-        isPhone ? AutofillHints.telephoneNumber : AutofillHints.email,
-      ],
+      keyboardType: TextInputType.phone,
+      textInputAction: TextInputAction.next,
+      autofillHints: const [AutofillHints.telephoneNumber],
       autocorrect: false,
-      onFieldSubmitted: submitOnDone ? (_) => _getSubmitAction()() : null,
-      inputFormatters: isPhone
-          ? [
-              FilteringTextInputFormatter.allow(RegExp(r'[\d+\-() ]')),
-              LengthLimitingTextInputFormatter(18),
-            ]
-          : null,
-      decoration: _modernInputDecoration(
-        label: isPhone ? 'Номер телефона' : 'Электронная почта',
-        hint: isPhone ? '+7 (999) 123-45-67' : 'partner@example.com',
-        prefixIcon: isPhone ? LucideIcons.phone : LucideIcons.mail,
+      inputFormatters: [
+        FilteringTextInputFormatter.allow(RegExp(r'[\d+\-() ]')),
+        LengthLimitingTextInputFormatter(18),
+      ],
+      decoration: _flatInputDecoration(
+        label: 'Номер телефона *',
+        hint: '70000000000',
+        helperText: 'Начинается с 7 или 8 (11 цифр).',
+        prefixIcon: LucideIcons.phone,
       ),
-      validator: _validateIdentifier,
+      validator: _validateRussianPhone,
+    );
+  }
+
+  /// Six individual flat OTP boxes backed by a single focusable input so SMS autofill,
+  /// clipboard paste, and backspace work reliably on every keyboard, with automatic
+  /// verification as soon as the 6th digit is entered.
+  Widget _buildSixDigitOtpBoxes() {
+    return FormField<String>(
+      initialValue: _otpController.text,
+      validator: (_) => _validateOtp(_otpController.text),
+      builder: (fieldState) {
+        return ValueListenableBuilder<TextEditingValue>(
+          valueListenable: _otpController,
+          builder: (context, value, _) {
+            final code = value.text;
+            final bool hasError = fieldState.hasError || _errorMessage != null;
+            final bool isFocused = _otpFocusNode.hasFocus;
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    Row(
+                      children: List.generate(6, (index) {
+                        final bool isFilled = index < code.length;
+                        final bool isActive =
+                            isFocused &&
+                            !_isLoading &&
+                            (index == code.length ||
+                                (code.length == 6 && index == 5));
+                        final String digit = isFilled ? code[index] : '';
+
+                        final Color borderColor = hasError
+                            ? const Color(0xFFEF4444)
+                            : isActive
+                            ? _inkPrimary
+                            : isFilled
+                            ? _borderStrong
+                            : _borderSubtle;
+
+                        final Color fillColor = hasError
+                            ? const Color(0xFFFEF2F2)
+                            : isActive
+                            ? Colors.white
+                            : _surfaceSubtle;
+
+                        return Expanded(
+                          child: Padding(
+                            padding: EdgeInsets.only(right: index == 5 ? 0 : 8),
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 160),
+                              curve: Curves.easeOutCubic,
+                              height: 54,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: fillColor,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: borderColor,
+                                  width: isActive || hasError ? 1.6 : 1.0,
+                                ),
+                              ),
+                              child: isFilled
+                                  ? Text(
+                                      digit,
+                                      style: TextStyle(
+                                        fontSize: 22,
+                                        fontWeight: FontWeight.w800,
+                                        color: hasError
+                                            ? _dangerRed
+                                            : _inkPrimary,
+                                      ),
+                                    )
+                                  : isActive
+                                  ? Container(
+                                      width: 2,
+                                      height: 22,
+                                      decoration: BoxDecoration(
+                                        color: _inkPrimary,
+                                        borderRadius: BorderRadius.circular(1),
+                                      ),
+                                    )
+                                  : const Text(
+                                      '•',
+                                      style: TextStyle(
+                                        fontSize: 20,
+                                        color: Color(0xFFCBD5E1),
+                                      ),
+                                    ),
+                            ),
+                          ),
+                        );
+                      }),
+                    ),
+
+                    // Transparent overlay TextField preserves native tap-to-focus,
+                    // long-press paste, Android/iOS SMS autofill, and backspace handling.
+                    Positioned.fill(
+                      child: Opacity(
+                        opacity: 0.0,
+                        child: TextField(
+                          controller: _otpController,
+                          focusNode: _otpFocusNode,
+                          enabled: !_isLoading,
+                          keyboardType: TextInputType.number,
+                          textInputAction: TextInputAction.done,
+                          autofillHints: const [AutofillHints.oneTimeCode],
+                          showCursor: false,
+                          enableSuggestions: false,
+                          autocorrect: false,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                            LengthLimitingTextInputFormatter(6),
+                          ],
+                          onTap: () {
+                            // Keep cursor at end so typing/backspace flows sequentially
+                            final len = _otpController.text.length;
+                            _otpController.selection = TextSelection.collapsed(
+                              offset: len,
+                            );
+                          },
+                          onChanged: (raw) {
+                            fieldState.didChange(raw);
+
+                            if (_errorMessage != null) {
+                              setState(() => _errorMessage = null);
+                            }
+
+                            if (raw.length < 6) {
+                              _lastAutoSubmittedOtp = '';
+                              return;
+                            }
+
+                            // Automatically verify when the 6th box is filled
+                            if (raw.length == 6 &&
+                                !_isLoading &&
+                                raw != _lastAutoSubmittedOtp) {
+                              _lastAutoSubmittedOtp = raw;
+                              WidgetsBinding.instance.addPostFrameCallback((_) {
+                                if (mounted &&
+                                    !_isLoading &&
+                                    _mode == AuthMode.verifyOtp &&
+                                    _otpController.text.trim().length == 6) {
+                                  _handleVerifyOtp();
+                                }
+                              });
+                            }
+                          },
+                          onSubmitted: (_) {
+                            if (_otpController.text.trim().length == 6) {
+                              _handleVerifyOtp();
+                            }
+                          },
+                          decoration: const InputDecoration(
+                            border: InputBorder.none,
+                            counterText: '',
+                            contentPadding: EdgeInsets.zero,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+
+                if (fieldState.hasError && fieldState.errorText != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(
+                      fieldState.errorText!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: _dangerRed,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        );
+      },
     );
   }
 
@@ -894,7 +1157,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       duration: const Duration(milliseconds: 180),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
-        color: satisfied ? const Color(0xFFECFDF5) : _surfaceCanvas,
+        color: satisfied ? const Color(0xFFECFDF5) : _surfaceSubtle,
         borderRadius: BorderRadius.circular(20),
         border: Border.all(
           color: satisfied ? const Color(0xFFA7F3D0) : _borderSubtle,
@@ -937,9 +1200,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
             decoration: BoxDecoration(
-              color: _showTermsError
-                  ? const Color(0xFFFEF2F2)
-                  : const Color(0xFFF8FAFC),
+              color: _showTermsError ? const Color(0xFFFEF2F2) : _surfaceSubtle,
               borderRadius: BorderRadius.circular(12),
               border: Border.all(
                 color: _showTermsError
@@ -988,7 +1249,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
             child: Text(
               'Необходимо принять договор-оферту исполнителя',
               style: TextStyle(
-                color: Color(0xFFDC2626),
+                color: _dangerRed,
                 fontSize: 11.5,
                 fontWeight: FontWeight.w600,
               ),
@@ -1004,7 +1265,6 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   @override
   Widget build(BuildContext context) {
     final bool canPopDirectly = _mode == AuthMode.login;
-    final topInset = MediaQuery.paddingOf(context).top;
 
     return PopScope(
       canPop: canPopDirectly,
@@ -1014,104 +1274,39 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         }
       },
       child: AnnotatedRegion<SystemUiOverlayStyle>(
-        value: SystemUiOverlayStyle.light,
+        value: SystemUiOverlayStyle.dark.copyWith(
+          statusBarColor: Colors.transparent,
+        ),
         child: Scaffold(
-          backgroundColor: _surfaceCanvas,
+          backgroundColor: const Color(0xFFF8FAFC),
           body: Stack(
             children: [
-              // Atmospheric Executive Top Banner
-              Container(
-                height: 270 + topInset,
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      Color(0xFF070D19),
-                      Color(0xFF0F172A),
-                      Color(0xFF132A2E),
-                    ],
-                  ),
-                  // borderRadius: BorderRadius.vertical(
-                  //   bottom: Radius.circular(32),
-                  // ),
-                ),
-              ),
+              // Clean minimal luminous backdrop
+              _buildMinimalBackground(),
 
-              // Subtle ambient glow accents on banner
-              // Positioned(
-              //   top: -50,
-              //   right: -40,
-              //   child: IgnorePointer(
-              //     child: Container(
-              //       width: 190,
-              //       height: 190,
-              //       decoration: BoxDecoration(
-              //         shape: BoxShape.circle,
-              //         color: _brandCiti.withValues(alpha: 0.1),
-              //       ),
-              //     ),
-              //   ),
-              // ),
-              // Positioned(
-              //   top: 90,
-              //   left: -60,
-              //   child: IgnorePointer(
-              //     child: Container(
-              //       width: 160,
-              //       height: 160,
-              //       decoration: BoxDecoration(
-              //         shape: BoxShape.circle,
-              //         color: _brandKlin.withValues(alpha: 0.08),
-              //       ),
-              //     ),
-              //   ),
-              // ),
-
-              // Foreground Scrollable Content
+              // Foreground Content
               SafeArea(
                 child: Column(
                   children: [
-                    // Top Bar with Back Button + Brand Wordmark
+                    // Back / Close action bar
                     Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
                       child: Row(
                         children: [
                           if (_mode != AuthMode.login)
-                            IconButton(
-                              onPressed: _handleBackNavigation,
+                            _buildTopNavButton(
+                              icon: LucideIcons.arrow_left,
                               tooltip: 'Назад',
-                              style: IconButton.styleFrom(
-                                backgroundColor: Colors.white.withValues(
-                                  alpha: 0.08,
-                                ),
-                              ),
-                              icon: const Icon(
-                                LucideIcons.arrow_left,
-                                color: Colors.white,
-                                size: 20,
-                              ),
+                              onPressed: _handleBackNavigation,
                             )
                           else if (context.canPop())
-                            IconButton(
-                              onPressed: () => context.pop(),
+                            _buildTopNavButton(
+                              icon: LucideIcons.x,
                               tooltip: 'Закрыть',
-                              style: IconButton.styleFrom(
-                                backgroundColor: Colors.white.withValues(
-                                  alpha: 0.08,
-                                ),
-                              ),
-                              icon: const Icon(
-                                LucideIcons.x,
-                                color: Colors.white,
-                                size: 20,
-                              ),
+                              onPressed: () => context.pop(),
                             )
                           else
-                            const SizedBox(width: 44),
+                            const SizedBox(height: 40),
                         ],
                       ),
                     ),
@@ -1120,22 +1315,20 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                       child: SingleChildScrollView(
                         keyboardDismissBehavior:
                             ScrollViewKeyboardDismissBehavior.onDrag,
-                        padding: const EdgeInsets.fromLTRB(20, 10, 20, 28),
+                        padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
                         child: Center(
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 440),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                // Hero Icon + Dynamic Title & Subtitle
-
                                 Text(
                                   _getAppBarTitle(),
                                   textAlign: TextAlign.center,
                                   style: const TextStyle(
                                     fontSize: 24,
                                     fontWeight: FontWeight.w800,
-                                    color: Colors.white,
+                                    color: _inkPrimary,
                                     letterSpacing: -0.4,
                                   ),
                                 ),
@@ -1147,37 +1340,21 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                   child: Text(
                                     _getSubtitle(),
                                     textAlign: TextAlign.center,
-                                    style: TextStyle(
+                                    style: const TextStyle(
                                       fontSize: 13.5,
-                                      color: Colors.white.withValues(
-                                        alpha: 0.78,
-                                      ),
-                                      height: 1.4,
+                                      color: _inkSecondary,
+                                      height: 1.45,
                                     ),
                                   ),
                                 ),
                                 const SizedBox(height: 22),
 
-                                // Elevated Form Surface Card
+                                // Flat borderless form container
                                 Container(
-                                  padding: const EdgeInsets.all(22),
+                                  padding: const EdgeInsets.all(20),
                                   decoration: BoxDecoration(
                                     color: Colors.white,
-                                    borderRadius: BorderRadius.circular(24),
-                                    border: Border.all(
-                                      color: _borderSubtle.withValues(
-                                        alpha: 0.8,
-                                      ),
-                                    ),
-                                    boxShadow: [
-                                      BoxShadow(
-                                        color: _inkPrimary.withValues(
-                                          alpha: 0.08,
-                                        ),
-                                        blurRadius: 28,
-                                        offset: const Offset(0, 12),
-                                      ),
-                                    ],
+                                    borderRadius: BorderRadius.circular(20),
                                   ),
                                   child: AutofillGroup(
                                     child: Form(
@@ -1188,7 +1365,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                         children: [
                                           AnimatedSwitcher(
                                             duration: const Duration(
-                                              milliseconds: 240,
+                                              milliseconds: 220,
                                             ),
                                             switchInCurve: Curves.easeOutCubic,
                                             switchOutCurve: Curves.easeInCubic,
@@ -1200,7 +1377,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                                       position: Tween<Offset>(
                                                         begin: const Offset(
                                                           0,
-                                                          0.04,
+                                                          0.03,
                                                         ),
                                                         end: Offset.zero,
                                                       ).animate(animation),
@@ -1238,7 +1415,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                                     ),
                                                     child: Icon(
                                                       LucideIcons.circle_alert,
-                                                      color: Color(0xFFDC2626),
+                                                      color: _dangerRed,
                                                       size: 18,
                                                     ),
                                                   ),
@@ -1262,11 +1439,11 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                             ),
                                           ],
 
-                                          const SizedBox(height: 22),
+                                          const SizedBox(height: 20),
 
-                                          // Primary Submit CTA
+                                          // Flat Primary Submit CTA
                                           SizedBox(
-                                            height: 54,
+                                            height: 52,
                                             child: ElevatedButton(
                                               onPressed: _isLoading
                                                   ? null
@@ -1277,25 +1454,26 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                                 disabledBackgroundColor:
                                                     const Color(0xFF94A3B8),
                                                 elevation: 0,
+                                                shadowColor: Colors.transparent,
                                                 shape: RoundedRectangleBorder(
                                                   borderRadius:
-                                                      BorderRadius.circular(14),
+                                                      BorderRadius.circular(12),
                                                 ),
                                               ),
                                               child: _isLoading
                                                   ? const SizedBox(
-                                                      height: 22,
-                                                      width: 22,
+                                                      height: 20,
+                                                      width: 20,
                                                       child:
                                                           CircularProgressIndicator(
-                                                            strokeWidth: 2.5,
+                                                            strokeWidth: 2.2,
                                                             color: Colors.white,
                                                           ),
                                                     )
                                                   : Text(
                                                       _getSubmitButtonText(),
                                                       style: const TextStyle(
-                                                        fontSize: 15.5,
+                                                        fontSize: 15,
                                                         fontWeight:
                                                             FontWeight.w700,
                                                         letterSpacing: 0.1,
@@ -1326,22 +1504,6 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     );
   }
 
-  IconData _getHeaderIcon() {
-    switch (_mode) {
-      case AuthMode.login:
-        return LucideIcons.briefcase;
-      case AuthMode.register:
-      case AuthMode.activateWorker:
-        return LucideIcons.user_plus;
-      case AuthMode.verifyOtp:
-        return LucideIcons.shield_check;
-      case AuthMode.forgotPassword:
-        return LucideIcons.key_round;
-      case AuthMode.resetPassword:
-        return LucideIcons.lock_keyhole;
-    }
-  }
-
   String _getAppBarTitle() {
     switch (_mode) {
       case AuthMode.login:
@@ -1362,18 +1524,18 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   String _getSubtitle() {
     switch (_mode) {
       case AuthMode.login:
-        return 'Управляйте заказами, графиком и выплатами в одном приложении';
+        return 'Войдите по номеру телефона или Электронная почта, чтобы управлять заказами и выплатами';
       case AuthMode.register:
-        return 'Создайте профиль мастера. Если у вас уже есть аккаунт клиента, введите его номер и пароль.';
+        return 'Создайте профиль мастера по номеру телефона или Электронная почта.';
       case AuthMode.activateWorker:
         return 'Подключите профиль исполнителя к существующему аккаунту клиента';
       case AuthMode.verifyOtp:
         final displayTarget = _activeIdentifier.isNotEmpty
             ? _activeIdentifier
             : _idController.text.trim();
-        return 'Мы отправили проверочный код на $displayTarget';
+        return 'Мы отправили 6-значный код на $displayTarget';
       case AuthMode.forgotPassword:
-        return 'Укажите телефон или Email для получения кода восстановления';
+        return 'Укажите номер телефона или Электронная почта для получения кода восстановления';
       case AuthMode.resetPassword:
         return 'Задайте новый надёжный пароль для входа в кабинет партнёра';
     }
@@ -1419,8 +1581,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _buildIdentifierTypeToggle(),
-            _buildIdentifierField(),
+            _buildUnifiedIdentifierField(),
             const SizedBox(height: 14),
             TextFormField(
               controller: _passwordController,
@@ -1430,7 +1591,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               textInputAction: TextInputAction.done,
               autofillHints: const [AutofillHints.password],
               onFieldSubmitted: (_) => _handleLogin(),
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Пароль',
                 hint: 'Введите ваш пароль',
                 prefixIcon: LucideIcons.lock,
@@ -1446,6 +1607,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               ),
               validator: (v) => _validatePassword(v, strict: true),
             ),
+            const SizedBox(height: 6),
             Align(
               alignment: Alignment.centerRight,
               child: TextButton(
@@ -1477,7 +1639,6 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _buildIdentifierTypeToggle(),
             TextFormField(
               controller: _firstNameController,
               enabled: !_isLoading,
@@ -1485,7 +1646,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               textCapitalization: TextCapitalization.words,
               textInputAction: TextInputAction.next,
               autofillHints: const [AutofillHints.givenName],
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Имя *',
                 hint: 'Иван',
                 prefixIcon: LucideIcons.user,
@@ -1500,7 +1661,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               textCapitalization: TextCapitalization.words,
               textInputAction: TextInputAction.next,
               autofillHints: const [AutofillHints.familyName],
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Фамилия *',
                 hint: 'Иванов',
                 prefixIcon: LucideIcons.user_check,
@@ -1515,7 +1676,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               textCapitalization: TextCapitalization.words,
               textInputAction: TextInputAction.next,
               autofillHints: const [AutofillHints.middleName],
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Отчество (необязательно)',
                 hint: 'Иванович',
                 prefixIcon: LucideIcons.badge_info,
@@ -1523,7 +1684,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               validator: _validateOptionalMiddleName,
             ),
             const SizedBox(height: 12),
-            _buildIdentifierField(),
+            _buildRegisterPhoneField(),
             const SizedBox(height: 12),
             TextFormField(
               controller: _passwordController,
@@ -1533,7 +1694,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               textInputAction: TextInputAction.done,
               autofillHints: const [AutofillHints.newPassword],
               onFieldSubmitted: (_) => _handleRegister(),
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Пароль *',
                 hint: '••••••••',
                 prefixIcon: LucideIcons.lock,
@@ -1563,7 +1724,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
                 color: const Color(0xFFF0F9FF),
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: const Color(0xFFBAE6FD)),
               ),
               child: Row(
@@ -1600,7 +1761,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               textCapitalization: TextCapitalization.words,
               textInputAction: TextInputAction.next,
               autofillHints: const [AutofillHints.givenName],
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Имя *',
                 hint: 'Иван',
                 prefixIcon: LucideIcons.user,
@@ -1615,7 +1776,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               textCapitalization: TextCapitalization.words,
               textInputAction: TextInputAction.next,
               autofillHints: const [AutofillHints.familyName],
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Фамилия *',
                 hint: 'Иванов',
                 prefixIcon: LucideIcons.user_check,
@@ -1630,7 +1791,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               textCapitalization: TextCapitalization.words,
               textInputAction: TextInputAction.done,
               autofillHints: const [AutofillHints.middleName],
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Отчество (необязательно)',
                 hint: 'Иванович',
                 prefixIcon: LucideIcons.badge_info,
@@ -1650,15 +1811,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           children: [
             if (displayTarget.isNotEmpty)
               Container(
-                margin: const EdgeInsets.only(bottom: 16),
+                margin: const EdgeInsets.only(bottom: 18),
                 padding: const EdgeInsets.symmetric(
                   horizontal: 12,
-                  vertical: 7,
+                  vertical: 6,
                 ),
                 decoration: BoxDecoration(
-                  color: _surfaceCanvas,
+                  color: _surfaceMuted,
                   borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: _borderSubtle),
                 ),
                 child: Text(
                   displayTarget,
@@ -1669,55 +1829,29 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   ),
                 ),
               ),
-            TextFormField(
-              controller: _otpController,
-              enabled: !_isLoading,
-              keyboardType: TextInputType.number,
-              textInputAction: TextInputAction.done,
-              autofillHints: const [AutofillHints.oneTimeCode],
-              maxLength: 6,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 10,
-                color: _inkPrimary,
-              ),
-              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              onFieldSubmitted: (_) => _handleVerifyOtp(),
-              decoration: _modernInputDecoration(
-                label: 'Код подтверждения',
-                hint: '••••••',
-                prefixIcon: LucideIcons.key_round,
-              ).copyWith(counterText: ''),
-              validator: _validateOtp,
-            ),
-            const SizedBox(height: 16),
+            _buildSixDigitOtpBoxes(),
+            const SizedBox(height: 18),
             if (_resendSecondsRemaining > 0)
               Container(
                 padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 7,
+                  horizontal: 14,
+                  vertical: 8,
                 ),
                 decoration: BoxDecoration(
-                  color: _surfaceCanvas,
+                  color: const Color(0xFFFEF2F2),
                   borderRadius: BorderRadius.circular(20),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(
-                      LucideIcons.clock,
-                      size: 14,
-                      color: _inkSecondary,
-                    ),
+                    const Icon(LucideIcons.clock, size: 14, color: _dangerRed),
                     const SizedBox(width: 6),
                     Text(
                       'Повторная отправка через $_resendSecondsRemaining сек.',
                       style: const TextStyle(
                         fontSize: 12.5,
-                        color: _inkSecondary,
-                        fontWeight: FontWeight.w600,
+                        color: _dangerRed,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ],
@@ -1741,21 +1875,18 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
             const SizedBox(height: 4),
             TextButton(
               onPressed: _isLoading ? null : _handleBackNavigation,
-              child: const Text(
-                'Изменить номер или Email',
-                style: TextStyle(fontSize: 13, color: _inkSecondary),
+              child: Text(
+                _otpContext == 'REGISTER'
+                    ? 'Изменить номер телефона'
+                    : 'Изменить телефон или Электронная почта',
+                style: const TextStyle(fontSize: 13, color: _inkSecondary),
               ),
             ),
           ],
         );
 
       case AuthMode.forgotPassword:
-        return Column(
-          children: [
-            _buildIdentifierTypeToggle(),
-            _buildIdentifierField(submitOnDone: true),
-          ],
-        );
+        return _buildUnifiedIdentifierField(submitOnDone: true);
 
       case AuthMode.resetPassword:
         return Column(
@@ -1768,7 +1899,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               keyboardType: TextInputType.visiblePassword,
               textInputAction: TextInputAction.next,
               autofillHints: const [AutofillHints.newPassword],
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Новый пароль',
                 hint: 'Минимум 8 символов (A-Z, 0-9)',
                 prefixIcon: LucideIcons.lock_keyhole,
@@ -1794,7 +1925,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               keyboardType: TextInputType.visiblePassword,
               textInputAction: TextInputAction.done,
               onFieldSubmitted: (_) => _handleResetPassword(),
-              decoration: _modernInputDecoration(
+              decoration: _flatInputDecoration(
                 label: 'Повторите новый пароль',
                 hint: '••••••••',
                 prefixIcon: LucideIcons.lock_keyhole,
@@ -1821,7 +1952,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   Widget _buildBottomLinks() {
     if (_mode == AuthMode.login) {
       return Padding(
-        padding: const EdgeInsets.only(top: 18),
+        padding: const EdgeInsets.only(top: 20),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1847,7 +1978,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               onPressed: _isLoading
                   ? null
                   : () => _switchMode(AuthMode.register),
-              icon: const Icon(LucideIcons.user_plus, size: 18),
+              icon: const Icon(LucideIcons.user_plus, size: 17),
               label: const Text(
                 'Стать партнёром',
                 style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
@@ -1855,10 +1986,12 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
               style: OutlinedButton.styleFrom(
                 backgroundColor: Colors.white,
                 foregroundColor: _inkPrimary,
-                side: const BorderSide(color: Color(0xFFCBD5E1)),
+                elevation: 0,
+                shadowColor: Colors.transparent,
+                side: const BorderSide(color: _borderStrong),
                 padding: const EdgeInsets.symmetric(vertical: 15),
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(12),
                 ),
               ),
             ),

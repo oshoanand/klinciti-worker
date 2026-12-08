@@ -149,8 +149,8 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
                 ),
                 Expanded(
                   child: _NavItem(
-                    icon: LucideIcons.clipboard_list,
-                    label: 'Заказы',
+                    icon: LucideIcons.square_chart_gantt,
+                    label: 'заявка',
                     isSelected: currentIndex == 1 && !_isDrawerOpen,
                     onTap: () => _onTabClick(1),
                   ),
@@ -198,7 +198,9 @@ class _NavItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = isSelected ? const Color(0xFF0F172A) : Colors.grey.shade400;
+    final color = isSelected
+        ? const Color.fromARGB(255, 233, 54, 18)
+        : const Color.fromARGB(255, 149, 148, 148);
 
     return Semantics(
       button: true,

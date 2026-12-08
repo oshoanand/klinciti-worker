@@ -314,7 +314,7 @@ class _PendingReviewScreenState extends ConsumerState<PendingReviewScreen>
                         ),
                         const SizedBox(height: 28),
                         const Text(
-                          'Анкета на модерации',
+                          'Спасибо! за регистрацию',
                           style: TextStyle(
                             fontSize: 24,
                             fontWeight: FontWeight.w900,
@@ -324,7 +324,7 @@ class _PendingReviewScreenState extends ConsumerState<PendingReviewScreen>
                         ),
                         const SizedBox(height: 12),
                         const Text(
-                          'Мы проверяем ваши документы. Обычно это занимает от 1 до 24 часов. Мы пришлём push-уведомление, как только аккаунт будет активирован.',
+                          'Мы проверяем ваши документы. Обычно это занимает от 1 до 24 часов.',
                           style: TextStyle(
                             fontSize: 15,
                             color: _inkSecondary,
