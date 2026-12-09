@@ -1,4 +1,26 @@
+import 'dart:convert';
+
 typedef JsonMap = Map<String, dynamic>;
+
+String? _firstNonEmpty(List<dynamic> values) {
+  for (final value in values) {
+    if (value == null) continue;
+    final trimmed = value.toString().trim();
+    if (trimmed.isNotEmpty) return trimmed;
+  }
+  return null;
+}
+
+JsonMap _parseJsonMap(dynamic raw) {
+  if (raw is Map) return JsonMap.from(raw);
+  if (raw is String && raw.trim().isNotEmpty) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) return JsonMap.from(decoded);
+    } catch (_) {}
+  }
+  return const <String, dynamic>{};
+}
 
 String formatRubFromKopeks(int kopeks, {bool showPlusSign = false}) {
   final isNegative = kopeks < 0;
@@ -24,14 +46,16 @@ int parseKopeksValue(dynamic value) {
   if (value == null) return 0;
   if (value is int) return value;
   if (value is num) return value.round();
-  return int.tryParse(value.toString()) ?? 0;
+  final trimmed = value.toString().trim();
+  if (trimmed.isEmpty) return 0;
+  return int.tryParse(trimmed) ?? double.tryParse(trimmed)?.round() ?? 0;
 }
 
 bool _parseBoolValue(dynamic value, {required bool fallback}) {
   if (value == null) return fallback;
   if (value is bool) return value;
   if (value is num) return value != 0;
-  final lower = value.toString().toLowerCase();
+  final lower = value.toString().trim().toLowerCase();
   if (lower == 'true' || lower == '1') return true;
   if (lower == 'false' || lower == '0') return false;
   return fallback;
@@ -40,10 +64,11 @@ bool _parseBoolValue(dynamic value, {required bool fallback}) {
 class WorkerWalletSnapshot {
   final String workerId;
   final int balanceKopeks;
-  final int debtLimitKopeks; // Always negative, e.g. -300000 (-3 000 ₽)
+  final int debtLimitKopeks; // Non-positive, e.g. -300000 (-3 000 ₽) or 0
   final bool canAcceptCash;
   final bool manualCashBan;
   final DateTime? debtBlockedAt;
+  final DateTime? debtSince;
 
   const WorkerWalletSnapshot({
     required this.workerId,
@@ -52,6 +77,7 @@ class WorkerWalletSnapshot {
     required this.canAcceptCash,
     required this.manualCashBan,
     this.debtBlockedAt,
+    this.debtSince,
   });
 
   bool get hasDebt => balanceKopeks < 0;
@@ -71,7 +97,8 @@ class WorkerWalletSnapshot {
 
   /// Ratio from 0.0 to 1.0 representing how full the debt cap is
   double get debtUsageRatio {
-    if (debtCapKopeks <= 0 || !hasDebt) return 0.0;
+    if (!hasDebt) return 0.0;
+    if (debtCapKopeks <= 0) return 1.0;
     return (debtKopeks / debtCapKopeks).clamp(0.0, 1.0);
   }
 
@@ -90,12 +117,13 @@ class WorkerWalletSnapshot {
 
   factory WorkerWalletSnapshot.fromJson(JsonMap json) {
     final blockedRaw = json['debt_blocked_at'] ?? json['debtBlockedAt'];
+    final debtSinceRaw = json['debt_since'] ?? json['debtSince'];
     final rawLimit = parseKopeksValue(
       json['debt_limit_kopeks'] ?? json['debtLimitKopeks'] ?? -300000,
     );
 
     return WorkerWalletSnapshot(
-      workerId: (json['worker_id'] ?? json['workerId'] ?? '').toString(),
+      workerId: _firstNonEmpty([json['worker_id'], json['workerId']]) ?? '',
       balanceKopeks: parseKopeksValue(
         json['balance_kopeks'] ?? json['balanceKopeks'],
       ),
@@ -109,7 +137,10 @@ class WorkerWalletSnapshot {
         fallback: false,
       ),
       debtBlockedAt: blockedRaw != null
-          ? DateTime.tryParse(blockedRaw.toString())
+          ? DateTime.tryParse(blockedRaw.toString().trim())
+          : null,
+      debtSince: debtSinceRaw != null
+          ? DateTime.tryParse(debtSinceRaw.toString().trim())
           : null,
     );
   }
@@ -123,6 +154,7 @@ class WorkerLedgerEntry {
   final String? jobId;
   final String? reference;
   final String? note;
+  final JsonMap metadata;
   final DateTime? createdAt;
 
   const WorkerLedgerEntry({
@@ -133,25 +165,46 @@ class WorkerLedgerEntry {
     this.jobId,
     this.reference,
     this.note,
+    this.metadata = const <String, dynamic>{},
     this.createdAt,
   });
 
   bool get isCredit => amountKopeks > 0;
   bool get isDebit => amountKopeks < 0;
 
+  bool get isWalletTopUp {
+    final upperType = entryType.trim().toUpperCase();
+    if (upperType == 'WALLET_TOPUP' || upperType == 'TOPUP') return true;
+    final metaKind = (metadata['kind'] ?? metadata['purpose'] ?? '')
+        .toString()
+        .trim()
+        .toUpperCase();
+    if (metaKind == 'WALLET_TOPUP' || metaKind == 'WORKER_WALLET_TOPUP') {
+      return true;
+    }
+    final lowerNote = (note ?? '').trim().toLowerCase();
+    return lowerNote.startsWith('пополнение кошелька');
+  }
+
   String get displayTitle {
-    switch (entryType.toUpperCase()) {
+    if (isWalletTopUp) {
+      return 'Пополнение кошелька';
+    }
+
+    switch (entryType.trim().toUpperCase()) {
       case 'CASH_COMMISSION_DEBIT':
         return 'Комиссия за наличный заказ';
       case 'DEBT_SETTLEMENT':
         return 'Погашение задолженности';
       case 'ONLINE_OFFSET':
       case 'PAYOUT_OFFSET':
-        return 'Зачет из онлайн-заказа';
+        return 'Зачёт из онлайн-заказа';
       case 'DISPUTE_REVERSAL':
         return 'Возврат комиссии по спору';
       case 'MANUAL_ADJUSTMENT':
         return 'Корректировка баланса';
+      case 'PAYOUT_OFFSET_REVERSAL':
+        return 'Отмена зачёта задолженности';
       default:
         return 'Операция по кошельку';
     }
@@ -160,9 +213,8 @@ class WorkerLedgerEntry {
   factory WorkerLedgerEntry.fromJson(JsonMap json) {
     final createdRaw = json['created_at'] ?? json['createdAt'];
     return WorkerLedgerEntry(
-      id: (json['id'] ?? '').toString(),
-      entryType: (json['entry_type'] ?? json['entryType'] ?? '')
-          .toString()
+      id: _firstNonEmpty([json['id']]) ?? '',
+      entryType: (_firstNonEmpty([json['entry_type'], json['entryType']]) ?? '')
           .toUpperCase(),
       amountKopeks: parseKopeksValue(
         json['amount_kopeks'] ?? json['amountKopeks'],
@@ -170,11 +222,12 @@ class WorkerLedgerEntry {
       balanceAfterKopeks: parseKopeksValue(
         json['balance_after_kopeks'] ?? json['balanceAfterKopeks'],
       ),
-      jobId: (json['job_id'] ?? json['jobId'])?.toString(),
-      reference: (json['reference'] ?? json['ref'])?.toString(),
-      note: (json['note'] ?? json['description'] ?? json['reason'])?.toString(),
+      jobId: _firstNonEmpty([json['job_id'], json['jobId']]),
+      reference: _firstNonEmpty([json['reference'], json['ref']]),
+      note: _firstNonEmpty([json['note'], json['description'], json['reason']]),
+      metadata: _parseJsonMap(json['metadata']),
       createdAt: createdRaw != null
-          ? DateTime.tryParse(createdRaw.toString())
+          ? DateTime.tryParse(createdRaw.toString().trim())
           : null,
     );
   }
@@ -194,7 +247,9 @@ class WorkerWalletLedgerResponse {
     final walletMap = json['wallet'] is Map
         ? JsonMap.from(json['wallet'] as Map)
         : <String, dynamic>{};
-    final rawEntries = (json['entries'] as List<dynamic>?) ?? const [];
+    final rawEntries = json['entries'] is List
+        ? json['entries'] as List<dynamic>
+        : const <dynamic>[];
 
     return WorkerWalletLedgerResponse(
       wallet: WorkerWalletSnapshot.fromJson(walletMap),
@@ -212,91 +267,12 @@ class WorkerConfirmCashResult {
 
   const WorkerConfirmCashResult({required this.message, this.wallet});
 
-  factory WorkerConfirmCashResult.fromJson(JsonMap json) {
-    return WorkerConfirmCashResult(
-      message: (json['message'] ?? 'Оплата наличными зафиксирована').toString(),
-      wallet: json['wallet'] is Map
-          ? WorkerWalletSnapshot.fromJson(JsonMap.from(json['wallet'] as Map))
-          : null,
-    );
-  }
-}
-
-class WorkerSavedCard {
-  final String id;
-  final String cardId; // Bank/T-Bank CardId or RebillId
-  final String pan; // Masked PAN e.g. "430000******0777"
-  final String? expDate;
-  final bool isDefault;
-
-  const WorkerSavedCard({
-    required this.id,
-    required this.cardId,
-    required this.pan,
-    this.expDate,
-    this.isDefault = false,
-  });
-
-  String get displayPan {
-    final digits = pan.replaceAll(RegExp(r'[^0-9*]'), '');
-    if (digits.length >= 4) {
-      return '•••• ${digits.substring(digits.length - 4)}';
-    }
-    return pan.isNotEmpty ? pan : 'Банковская карта';
-  }
-
-  factory WorkerSavedCard.fromJson(JsonMap json) {
-    final id = (json['id'] ?? json['card_id'] ?? json['cardId'] ?? '')
-        .toString();
-    final bankCardId =
-        (json['card_id'] ??
-                json['cardId'] ??
-                json['rebill_id'] ??
-                json['rebillId'] ??
-                id)
-            .toString();
-
-    return WorkerSavedCard(
-      id: id,
-      cardId: bankCardId,
-      pan: (json['pan'] ?? json['masked_pan'] ?? json['maskedCard'] ?? '')
-          .toString(),
-      expDate: (json['exp_date'] ?? json['expDate'])?.toString(),
-      isDefault:
-          json['is_default'] == true ||
-          json['isDefault'] == true ||
-          json['is_default'] == 1,
-    );
-  }
-}
-
-class WorkerDebtPaymentResult {
-  final String message;
-  final String? paymentUrl;
-  final String? paymentId;
-  final String status;
-  final WorkerWalletSnapshot? wallet;
-
-  const WorkerDebtPaymentResult({
-    required this.message,
-    this.paymentUrl,
-    this.paymentId,
-    this.status = 'NEW',
-    this.wallet,
-  });
-
-  bool get requiresBrowserRedirect =>
-      paymentUrl != null && paymentUrl!.trim().isNotEmpty;
-
-  factory WorkerDebtPaymentResult.fromJson(JsonMap raw) {
+  factory WorkerConfirmCashResult.fromJson(JsonMap raw) {
     final json = raw['data'] is Map ? JsonMap.from(raw['data'] as Map) : raw;
-    return WorkerDebtPaymentResult(
-      message: (json['message'] ?? 'Платеж инициирован').toString(),
-      paymentUrl:
-          (json['paymentUrl'] ?? json['payment_url'] ?? json['PaymentURL'])
-              ?.toString(),
-      paymentId: (json['paymentId'] ?? json['payment_id'])?.toString(),
-      status: (json['status'] ?? 'NEW').toString().toUpperCase(),
+    return WorkerConfirmCashResult(
+      message:
+          _firstNonEmpty([json['message'], raw['message']]) ??
+          'Оплата наличными зафиксирована',
       wallet: json['wallet'] is Map
           ? WorkerWalletSnapshot.fromJson(JsonMap.from(json['wallet'] as Map))
           : null,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -15,9 +16,6 @@ import '../../registration/data/category_model.dart';
 import '../../registration/providers/registration_provider.dart';
 import '../providers/profile_provider.dart';
 
-typedef JsonMap = Map<String, dynamic>;
-typedef StringSet = Set<String>;
-
 class ProfileEditScreen extends ConsumerStatefulWidget {
   const ProfileEditScreen({super.key});
 
@@ -26,13 +24,30 @@ class ProfileEditScreen extends ConsumerStatefulWidget {
 }
 
 class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
+  static const Color _inkPrimary = Color(0xFF0F172A);
+  static const Color _inkSecondary = Color(0xFF64748B);
+  static const Color _surfaceCanvas = Color(0xFFF8FAFC);
+  static const Color _borderSubtle = Color(0xFFE2E8F0);
+  static const Color _dangerRed = Color(0xFFDC2626);
+  static const Color _accentEmerald = Color(0xFF16A34A);
+
+  static final RegExp _emailLocalRegex = RegExp(
+    r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$",
+  );
+  static final RegExp _emailDomainRegex = RegExp(
+    r'^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$',
+  );
+  static final RegExp _emailTldRegex = RegExp(r'^[a-zA-Z]{2,}$');
+
   final _formKey = GlobalKey<FormState>();
   final ImagePicker _picker = ImagePicker();
 
-  // Personal Fields
+  // Personal & Contact Fields
   final _firstNameController = TextEditingController();
   final _middleNameController = TextEditingController();
   final _lastNameController = TextEditingController();
+  final _emailController = TextEditingController();
+  String? _verifiedEmail;
   String? _gender; // 'MALE' | 'FEMALE' | null
   String? _avatarUrl;
   File? _localAvatarFile;
@@ -55,12 +70,20 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
   final _vehicleNumberController = TextEditingController();
   bool _hasVehicle = false;
 
-  final StringSet _selectedCategoryIds = <String>{};
+  final Set<String> _selectedCategoryIds = <String>{};
 
   bool _isLoadingProfile = true;
+  bool _isPickingAvatar = false;
   bool _isUploadingAvatar = false;
+  bool _isOtpSheetOpen = false;
   String? _loadErrorMessage;
   String? _errorMessage;
+
+  bool get _hasAnyBankField =>
+      _bankNameController.text.trim().isNotEmpty ||
+      _bankBikController.text.trim().isNotEmpty ||
+      _checkingAccountController.text.trim().isNotEmpty ||
+      _correspondentAccountController.text.trim().isNotEmpty;
 
   @override
   void initState() {
@@ -75,6 +98,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
     _firstNameController.dispose();
     _middleNameController.dispose();
     _lastNameController.dispose();
+    _emailController.dispose();
     _innController.dispose();
     _companyController.dispose();
     _bankNameController.dispose();
@@ -88,6 +112,59 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
     _vehicleModelController.dispose();
     _vehicleNumberController.dispose();
     super.dispose();
+  }
+
+  // ==========================================
+  // VALIDATORS
+  // ==========================================
+  bool _isValidEmail(String value) {
+    final email = value.trim();
+    if (email.isEmpty || email.length > 254 || email.contains(' ')) {
+      return false;
+    }
+
+    final parts = email.split('@');
+    if (parts.length != 2) return false;
+
+    final local = parts[0];
+    final domain = parts[1];
+    if (local.isEmpty ||
+        local.length > 64 ||
+        domain.isEmpty ||
+        domain.length > 253) {
+      return false;
+    }
+
+    if (local.startsWith('.') ||
+        local.endsWith('.') ||
+        local.contains('..') ||
+        domain.startsWith('.') ||
+        domain.endsWith('.') ||
+        domain.contains('..')) {
+      return false;
+    }
+
+    final tld = domain.split('.').last;
+    return _emailLocalRegex.hasMatch(local) &&
+        _emailDomainRegex.hasMatch(domain) &&
+        _emailTldRegex.hasMatch(tld);
+  }
+
+  String? _validateOptionalEmail(String? value) {
+    final text = value?.trim() ?? '';
+    if (text.isEmpty) return null;
+    if (!_isValidEmail(text)) {
+      return 'Введите корректный Email (например: name@mail.ru)';
+    }
+    return null;
+  }
+
+  String? _validateRequiredName(String? value, String fieldLabel) {
+    final text = value?.trim() ?? '';
+    if (text.isEmpty) return 'Укажите $fieldLabel';
+    if (text.length < 2) return 'Минимум 2 символа';
+    if (text.length > 80) return 'Максимум 80 символов';
+    return null;
   }
 
   // ==========================================
@@ -105,18 +182,30 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
           .fetchProfileForEdit();
       if (!mounted) return;
 
-      final cachedUser = ref.read(currentUserProvider) ?? JsonMap();
+      final cachedUser =
+          ref.read(currentUserProvider) ?? const <String, dynamic>{};
 
-      String firstName = (profile.firstName ?? cachedUser['first_name'] ?? '')
-          .toString()
-          .trim();
-      String middleName =
-          (profile.middleName ?? cachedUser['middle_name'] ?? '')
+      String firstName =
+          (profile.firstName ??
+                  cachedUser['first_name'] ??
+                  cachedUser['firstName'] ??
+                  '')
               .toString()
               .trim();
-      String lastName = (profile.lastName ?? cachedUser['last_name'] ?? '')
-          .toString()
-          .trim();
+      String middleName =
+          (profile.middleName ??
+                  cachedUser['middle_name'] ??
+                  cachedUser['middleName'] ??
+                  '')
+              .toString()
+              .trim();
+      String lastName =
+          (profile.lastName ??
+                  cachedUser['last_name'] ??
+                  cachedUser['lastName'] ??
+                  '')
+              .toString()
+              .trim();
 
       if (firstName.isEmpty && lastName.isEmpty) {
         final fullName = (profile.name ?? cachedUser['name'] ?? '')
@@ -136,14 +225,28 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       _firstNameController.text = firstName;
       _middleNameController.text = middleName;
       _lastNameController.text = lastName;
-      _avatarUrl = profile.image ?? cachedUser['image']?.toString();
 
-      final rawGender = profile.gender?.toUpperCase();
+      final serverEmail = profile.email?.trim() ?? '';
+      final fallbackEmail = (cachedUser['email'] ?? '').toString().trim();
+      final resolvedEmail = serverEmail.isNotEmpty
+          ? serverEmail
+          : fallbackEmail;
+      _emailController.text = resolvedEmail;
+      _verifiedEmail = (profile.isEmailVerified && serverEmail.isNotEmpty)
+          ? serverEmail.toLowerCase()
+          : null;
+
+      _avatarUrl =
+          profile.image ??
+          cachedUser['image']?.toString() ??
+          cachedUser['photo']?.toString();
+
+      final rawGender = profile.gender?.trim().toUpperCase();
       _gender = (rawGender == 'MALE' || rawGender == 'FEMALE')
           ? rawGender
           : null;
 
-      switch (profile.legalType.toUpperCase()) {
+      switch (profile.legalType.trim().toUpperCase()) {
         case 'IP':
           _legalType = LegalType.ip;
           break;
@@ -180,7 +283,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       }
     } catch (e) {
       if (mounted) {
-        _loadErrorMessage = 'Ошибка загрузки профиля: $e';
+        _loadErrorMessage = ApiException.fromDioException(e).message;
       }
     } finally {
       if (mounted) setState(() => _isLoadingProfile = false);
@@ -191,52 +294,79 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
   // 2. AVATAR UPLOAD VIA PROVIDER
   // ==========================================
   Future<void> _pickAndUploadAvatar() async {
-    final ImageSource? source = await showModalBottomSheet<ImageSource>(
-      context: context,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (sheetCtx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'Фото профиля',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 12),
-              ListTile(
-                leading: const Icon(
-                  LucideIcons.camera,
-                  color: Color(0xFF0F172A),
+    if (_isPickingAvatar ||
+        _isUploadingAvatar ||
+        ref.read(profileMutationProvider)) {
+      return;
+    }
+
+    _isPickingAvatar = true;
+    ImageSource? source;
+    try {
+      source = await showModalBottomSheet<ImageSource>(
+        context: context,
+        useRootNavigator: true,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (sheetCtx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 12),
+                    decoration: BoxDecoration(
+                      color: _borderSubtle,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
                 ),
-                title: const Text('Сделать фото'),
-                onTap: () => Navigator.pop(sheetCtx, ImageSource.camera),
-              ),
-              ListTile(
-                leading: const Icon(
-                  LucideIcons.image,
-                  color: Color(0xFF0F172A),
+                const Text(
+                  'Фото профиля',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: _inkPrimary,
+                  ),
                 ),
-                title: const Text('Выбрать из галереи'),
-                onTap: () => Navigator.pop(sheetCtx, ImageSource.gallery),
-              ),
-            ],
+                const SizedBox(height: 12),
+                ListTile(
+                  leading: const Icon(LucideIcons.camera, color: _inkPrimary),
+                  title: const Text('Сделать фото'),
+                  onTap: () => Navigator.pop(sheetCtx, ImageSource.camera),
+                ),
+                ListTile(
+                  leading: const Icon(LucideIcons.image, color: _inkPrimary),
+                  title: const Text('Выбрать из галереи'),
+                  onTap: () => Navigator.pop(sheetCtx, ImageSource.gallery),
+                ),
+              ],
+            ),
           ),
         ),
-      ),
-    );
+      );
+    } finally {
+      if (source == null) {
+        _isPickingAvatar = false;
+      }
+    }
 
     if (source == null || !mounted) return;
 
     final previousLocalFile = _localAvatarFile;
+    final messenger = ScaffoldMessenger.of(context);
 
     try {
       final XFile? picked = await _picker.pickImage(
         source: source,
+        maxWidth: 1200,
+        maxHeight: 1200,
         imageQuality: 80,
       );
       if (picked == null || !mounted) return;
@@ -260,24 +390,29 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
     } on ApiException catch (e) {
       if (mounted) {
         setState(() => _localAvatarFile = previousLocalFile);
-        ScaffoldMessenger.of(context).showSnackBar(
+        messenger.showSnackBar(
           SnackBar(
             content: Text('Ошибка загрузки фото: ${e.message}'),
-            backgroundColor: Colors.red,
+            backgroundColor: _dangerRed,
+            behavior: SnackBarBehavior.floating,
           ),
         );
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         setState(() => _localAvatarFile = previousLocalFile);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Ошибка загрузки фото: $e'),
-            backgroundColor: Colors.red,
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Не удалось загрузить фото. Проверьте разрешения и интернет.',
+            ),
+            backgroundColor: _dangerRed,
+            behavior: SnackBarBehavior.floating,
           ),
         );
       }
     } finally {
+      _isPickingAvatar = false;
       if (mounted) setState(() => _isUploadingAvatar = false);
     }
   }
@@ -323,7 +458,36 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
   }
 
   // ==========================================
-  // 4. SAVE PROFILE VIA PROVIDER
+  // 4. EMAIL OTP VERIFICATION SHEET
+  // ==========================================
+  Future<String?> _showEmailOtpSheet({
+    required String targetEmail,
+    required int initialCooldownSeconds,
+  }) async {
+    if (_isOtpSheetOpen) return null;
+    _isOtpSheetOpen = true;
+
+    try {
+      return await showModalBottomSheet<String>(
+        context: context,
+        useRootNavigator: true,
+        isScrollControlled: true,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        builder: (_) => _EmailOtpVerificationSheet(
+          targetEmail: targetEmail,
+          initialCooldownSeconds: initialCooldownSeconds,
+        ),
+      );
+    } finally {
+      _isOtpSheetOpen = false;
+    }
+  }
+
+  // ==========================================
+  // 5. SAVE PROFILE VIA PROVIDER
   // ==========================================
   Future<void> _saveProfile() async {
     FocusScope.of(context).unfocus();
@@ -332,7 +496,8 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Проверьте заполнение обязательных полей'),
-          backgroundColor: Colors.red,
+          backgroundColor: _dangerRed,
+          behavior: SnackBarBehavior.floating,
         ),
       );
       return;
@@ -342,7 +507,8 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Выберите хотя бы одну категорию услуг'),
-          backgroundColor: Colors.red,
+          backgroundColor: _dangerRed,
+          behavior: SnackBarBehavior.floating,
         ),
       );
       return;
@@ -354,6 +520,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       final firstName = _firstNameController.text.trim();
       final middleName = _middleNameController.text.trim();
       final lastName = _lastNameController.text.trim();
+      final email = _emailController.text.trim().toLowerCase();
       final description = _descriptionController.text.trim();
       final bankName = _bankNameController.text.trim();
       final bankBik = _bankBikController.text.trim();
@@ -364,7 +531,8 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
         'firstName': firstName,
         'middleName': middleName.isEmpty ? null : middleName,
         'lastName': lastName,
-        if (_gender != null) 'gender': _gender,
+        'email': email.isEmpty ? null : email,
+        'gender': _gender,
         if (_avatarUrl != null && _avatarUrl!.trim().isNotEmpty)
           'image': _avatarUrl!.trim(),
         'legalType': _legalType.toBackendString(),
@@ -398,8 +566,55 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
 
       if (!mounted) return;
 
+      if (result.emailOtpSent) {
+        final targetEmail =
+            (result.pendingEmail != null && result.pendingEmail!.isNotEmpty)
+            ? result.pendingEmail!
+            : email;
+
+        final verifiedMessage = await _showEmailOtpSheet(
+          targetEmail: targetEmail,
+          initialCooldownSeconds: result.otpCooldownSeconds,
+        );
+
+        if (!mounted) return;
+
+        if (verifiedMessage != null) {
+          setState(() => _verifiedEmail = targetEmail.trim().toLowerCase());
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(verifiedMessage),
+              backgroundColor: _accentEmerald,
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+          if (context.canPop()) {
+            context.pop();
+          }
+        } else {
+          // Stay on screen so the worker can fix an email typo or re-save to trigger a new code
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Профиль сохранён. Email обновится после подтверждения кода.',
+              ),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
+        return;
+      }
+
+      if (email.isEmpty && _verifiedEmail != null) {
+        setState(() => _verifiedEmail = null);
+      }
+
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(result.message), backgroundColor: Colors.green),
+        SnackBar(
+          content: Text(result.message),
+          backgroundColor: _accentEmerald,
+          behavior: SnackBarBehavior.floating,
+        ),
       );
 
       if (context.canPop()) {
@@ -411,7 +626,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _errorMessage = 'Ошибка сохранения: $e');
+        setState(
+          () => _errorMessage = ApiException.fromDioException(e).message,
+        );
       }
     }
   }
@@ -423,41 +640,140 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
     return Container(
       width: 96,
       height: 96,
-      color: const Color(0xFFE2E8F0),
+      color: _borderSubtle,
       alignment: Alignment.center,
-      child: const Icon(LucideIcons.user, size: 40, color: Color(0xFF64748B)),
+      child: const Icon(LucideIcons.user, size: 40, color: _inkSecondary),
     );
   }
 
   InputDecoration _inputDecoration({
     required String label,
     String? hint,
+    String? helperText,
     required IconData icon,
+    Widget? suffixIcon,
   }) {
     return InputDecoration(
       labelText: label,
       hintText: hint,
+      helperText: helperText,
+      helperMaxLines: 2,
       alignLabelWithHint: true,
       errorMaxLines: 2,
-      prefixIcon: Icon(icon, size: 20, color: const Color(0xFF64748B)),
+      prefixIcon: Icon(icon, size: 20, color: _inkSecondary),
+      suffixIcon: suffixIcon,
       filled: true,
       fillColor: Colors.white,
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: Color(0xFFE2E8F0)),
+        borderSide: const BorderSide(color: _borderSubtle),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: Color(0xFFE2E8F0)),
+        borderSide: const BorderSide(color: _borderSubtle),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: Color(0xFF0F172A), width: 1.5),
+        borderSide: const BorderSide(color: _inkPrimary, width: 1.5),
+      ),
+      errorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: Color(0xFFEF4444)),
+      ),
+      focusedErrorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: Color(0xFFEF4444), width: 1.5),
       ),
     );
   }
 
-  Widget _buildCategoryTree(List<CategoryModel> categories) {
+  Widget _buildEmailField(bool isMutating) {
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _emailController,
+      builder: (context, value, _) {
+        final currentEmail = value.text.trim().toLowerCase();
+        final bool isCurrentEmailVerified =
+            _verifiedEmail != null &&
+            currentEmail.isNotEmpty &&
+            currentEmail == _verifiedEmail;
+        final bool isChangingVerifiedEmail =
+            _verifiedEmail != null &&
+            currentEmail.isNotEmpty &&
+            currentEmail != _verifiedEmail;
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextFormField(
+              controller: _emailController,
+              enabled: !isMutating,
+              keyboardType: TextInputType.emailAddress,
+              textInputAction: TextInputAction.next,
+              autofillHints: const [AutofillHints.email],
+              autocorrect: false,
+              decoration: _inputDecoration(
+                label: 'Электронная почта (необязательно)',
+                hint: 'partner@mail.ru',
+                helperText: isCurrentEmailVerified
+                    ? null
+                    : (isChangingVerifiedEmail
+                          ? 'Для нового Email потребуется подтвердить 6-значный код из письма'
+                          : 'При добавлении или смене Email потребуется подтвердить 6-значный код из письма'),
+                icon: LucideIcons.mail,
+                suffixIcon: isCurrentEmailVerified
+                    ? const Tooltip(
+                        message: 'Email подтверждён',
+                        child: Icon(
+                          LucideIcons.circle_check,
+                          size: 19,
+                          color: _accentEmerald,
+                        ),
+                      )
+                    : null,
+              ),
+              validator: _validateOptionalEmail,
+            ),
+            if (isCurrentEmailVerified)
+              Padding(
+                padding: const EdgeInsets.only(top: 8, left: 2),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFECFDF5),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: const Color(0xFFA7F3D0)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        LucideIcons.circle_check,
+                        size: 13,
+                        color: _accentEmerald,
+                      ),
+                      SizedBox(width: 5),
+                      Text(
+                        'Email подтверждён',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF065F46),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildCategoryTree(List<CategoryModel> categories, bool isDisabled) {
     if (categories.isEmpty) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 16),
@@ -482,24 +798,25 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
           return Card(
             elevation: 0,
             color: Colors.white,
+            clipBehavior: Clip.antiAlias,
             margin: const EdgeInsets.only(bottom: 10),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(14),
               side: BorderSide(
-                color: isMainSelected
-                    ? const Color(0xFF0F172A)
-                    : const Color(0xFFE2E8F0),
+                color: isMainSelected ? _inkPrimary : _borderSubtle,
                 width: isMainSelected ? 1.5 : 1.0,
               ),
             ),
             child: CheckboxListTile(
-              activeColor: const Color(0xFF0F172A),
+              activeColor: _inkPrimary,
               value: isMainSelected,
               title: Text(
                 mainCat.name,
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
-              onChanged: (val) => _toggleMainCategory(mainCat, val),
+              onChanged: isDisabled
+                  ? null
+                  : (val) => _toggleMainCategory(mainCat, val),
             ),
           );
         }
@@ -507,13 +824,14 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
         return Card(
           elevation: 0,
           color: Colors.white,
+          clipBehavior: Clip.antiAlias,
           margin: const EdgeInsets.only(bottom: 10),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
             side: BorderSide(
               color: (isMainSelected || selectedSubCount > 0)
-                  ? const Color(0xFF0F172A)
-                  : const Color(0xFFE2E8F0),
+                  ? _inkPrimary
+                  : _borderSubtle,
               width: (isMainSelected || selectedSubCount > 0) ? 1.5 : 1.0,
             ),
           ),
@@ -521,18 +839,20 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
             shape: const Border(),
             collapsedShape: const Border(),
             leading: Checkbox(
-              activeColor: const Color(0xFF0F172A),
+              activeColor: _inkPrimary,
               tristate: true,
               value: allSubsSelected
                   ? true
                   : (someSubsSelected ? null : isMainSelected),
-              onChanged: (_) => _toggleMainCategory(mainCat, !allSubsSelected),
+              onChanged: isDisabled
+                  ? null
+                  : (_) => _toggleMainCategory(mainCat, !allSubsSelected),
             ),
             title: Text(
               mainCat.name,
               style: const TextStyle(
                 fontWeight: FontWeight.w600,
-                color: Color(0xFF0F172A),
+                color: _inkPrimary,
               ),
             ),
             subtitle: Text(
@@ -546,18 +866,20 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     : FontWeight.normal,
                 color: selectedSubCount > 0
                     ? const Color(0xFF2563EB)
-                    : Colors.grey.shade600,
+                    : _inkSecondary,
               ),
             ),
             children: mainCat.subcategories.map((subCat) {
               final isSubSelected = _selectedCategoryIds.contains(subCat.id);
               return CheckboxListTile(
-                activeColor: const Color(0xFF0F172A),
+                activeColor: _inkPrimary,
                 contentPadding: const EdgeInsets.only(left: 28, right: 16),
                 dense: true,
                 title: Text(subCat.name),
                 value: isSubSelected,
-                onChanged: (val) => _toggleSubCategory(mainCat, subCat, val),
+                onChanged: isDisabled
+                    ? null
+                    : (val) => _toggleSubCategory(mainCat, subCat, val),
               );
             }).toList(),
           ),
@@ -588,8 +910,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
             ElevatedButton.icon(
               onPressed: _loadWorkerProfile,
               style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF0F172A),
+                backgroundColor: _inkPrimary,
                 foregroundColor: Colors.white,
+                elevation: 0,
               ),
               icon: const Icon(LucideIcons.refresh_cw, size: 16),
               label: const Text('Повторить'),
@@ -613,13 +936,22 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
     final innLength = isOOO ? 10 : 12;
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF8FAFC),
+      backgroundColor: _surfaceCanvas,
       appBar: AppBar(
+        centerTitle: false,
+        titleSpacing: 4,
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
         elevation: 0,
+        scrolledUnderElevation: 0,
+        systemOverlayStyle: SystemUiOverlayStyle.dark,
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1, color: _borderSubtle),
+        ),
         leading: IconButton(
-          icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
+          tooltip: 'Назад',
+          icon: const Icon(LucideIcons.arrow_left, color: _inkPrimary),
           onPressed: () {
             if (context.canPop()) {
               context.pop();
@@ -633,16 +965,15 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            fontWeight: FontWeight.bold,
+            fontWeight: FontWeight.w800,
             fontSize: 18,
-            color: Color(0xFF0F172A),
+            letterSpacing: -0.2,
+            color: _inkPrimary,
           ),
         ),
       ),
       body: _isLoadingProfile
-          ? const Center(
-              child: CircularProgressIndicator(color: Color(0xFF0F172A)),
-            )
+          ? const Center(child: CircularProgressIndicator(color: _inkPrimary))
           : _loadErrorMessage != null
           ? _buildLoadErrorState()
           : SafeArea(
@@ -661,7 +992,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     // ==========================================
                     Center(
                       child: GestureDetector(
-                        onTap: _isUploadingAvatar ? null : _pickAndUploadAvatar,
+                        onTap: (_isUploadingAvatar || isMutating)
+                            ? null
+                            : _pickAndUploadAvatar,
                         child: Stack(
                           clipBehavior: Clip.none,
                           children: [
@@ -720,7 +1053,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                               child: Container(
                                 padding: const EdgeInsets.all(8),
                                 decoration: BoxDecoration(
-                                  color: const Color(0xFF0F172A),
+                                  color: _inkPrimary,
                                   shape: BoxShape.circle,
                                   border: Border.all(
                                     color: Colors.white,
@@ -741,50 +1074,58 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 24),
 
                     // ==========================================
-                    // PERSONAL INFO
+                    // PERSONAL & CONTACT INFO
                     // ==========================================
                     const Text(
                       'Личные данные',
                       style: TextStyle(
                         fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF0F172A),
+                        fontWeight: FontWeight.w800,
+                        color: _inkPrimary,
                       ),
                     ),
                     const SizedBox(height: 16),
                     TextFormField(
                       controller: _lastNameController,
+                      enabled: !isMutating,
                       textCapitalization: TextCapitalization.words,
+                      textInputAction: TextInputAction.next,
                       decoration: _inputDecoration(
                         label: 'Фамилия *',
                         icon: LucideIcons.user,
                       ),
-                      validator: (v) => v == null || v.trim().isEmpty
-                          ? 'Укажите фамилию'
-                          : null,
+                      validator: (v) => _validateRequiredName(v, 'фамилию'),
                     ),
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _firstNameController,
+                      enabled: !isMutating,
                       textCapitalization: TextCapitalization.words,
+                      textInputAction: TextInputAction.next,
                       decoration: _inputDecoration(
                         label: 'Имя *',
                         icon: LucideIcons.user,
                       ),
-                      validator: (v) =>
-                          v == null || v.trim().isEmpty ? 'Укажите имя' : null,
+                      validator: (v) => _validateRequiredName(v, 'имя'),
                     ),
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _middleNameController,
+                      enabled: !isMutating,
                       textCapitalization: TextCapitalization.words,
+                      textInputAction: TextInputAction.next,
                       decoration: _inputDecoration(
                         label: 'Отчество (необязательно)',
                         icon: LucideIcons.user,
                       ),
+                      validator: (v) => (v != null && v.trim().length > 80)
+                          ? 'Максимум 80 символов'
+                          : null,
                     ),
                     const SizedBox(height: 14),
-                    DropdownButtonFormField<String>(
+                    _buildEmailField(isMutating),
+                    const SizedBox(height: 14),
+                    DropdownButtonFormField<String?>(
                       initialValue: _gender,
                       isExpanded: true,
                       decoration: _inputDecoration(
@@ -792,7 +1133,16 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                         icon: LucideIcons.users,
                       ),
                       items: const [
-                        DropdownMenuItem(
+                        DropdownMenuItem<String?>(
+                          value: null,
+                          child: Text(
+                            'Не указан',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: _inkSecondary),
+                          ),
+                        ),
+                        DropdownMenuItem<String?>(
                           value: 'MALE',
                           child: Text(
                             'Мужской',
@@ -800,7 +1150,7 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        DropdownMenuItem(
+                        DropdownMenuItem<String?>(
                           value: 'FEMALE',
                           child: Text(
                             'Женский',
@@ -809,7 +1159,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                           ),
                         ),
                       ],
-                      onChanged: (val) => setState(() => _gender = val),
+                      onChanged: isMutating
+                          ? null
+                          : (val) => setState(() => _gender = val),
                     ),
 
                     const SizedBox(height: 28),
@@ -821,8 +1173,17 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       'Юридический статус и реквизиты',
                       style: TextStyle(
                         fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF0F172A),
+                        fontWeight: FontWeight.w800,
+                        color: _inkPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Банковские реквизиты можно оставить пустыми и добавить позже — либо заполнить все 4 поля для выплат.',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: _inkSecondary,
+                        height: 1.35,
                       ),
                     ),
                     const SizedBox(height: 16),
@@ -859,23 +1220,27 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                           ),
                         ),
                       ],
-                      onChanged: (val) {
-                        if (val != null && val != _legalType) {
-                          setState(() {
-                            final oldWasOOO = _legalType == LegalType.ooo;
-                            final newIsOOO = val == LegalType.ooo;
-                            _legalType = val;
-                            if (oldWasOOO != newIsOOO) {
-                              _innController.clear();
-                            }
-                          });
-                        }
-                      },
+                      onChanged: isMutating
+                          ? null
+                          : (val) {
+                              if (val != null && val != _legalType) {
+                                setState(() {
+                                  final oldWasOOO = _legalType == LegalType.ooo;
+                                  final newIsOOO = val == LegalType.ooo;
+                                  _legalType = val;
+                                  if (oldWasOOO != newIsOOO) {
+                                    _innController.clear();
+                                  }
+                                });
+                              }
+                            },
                     ),
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _innController,
+                      enabled: !isMutating,
                       keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.next,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       maxLength: innLength,
                       decoration: _inputDecoration(
@@ -884,10 +1249,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                         icon: LucideIcons.file_text,
                       ).copyWith(counterText: ''),
                       validator: (val) {
-                        if (val == null || val.trim().isEmpty) {
-                          return 'Введите ИНН';
-                        }
-                        if (val.trim().length != innLength) {
+                        final text = val?.trim() ?? '';
+                        if (text.isEmpty) return 'Введите ИНН';
+                        if (text.length != innLength) {
                           return 'ИНН должен содержать $innLength цифр';
                         }
                         return null;
@@ -897,7 +1261,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       const SizedBox(height: 14),
                       TextFormField(
                         controller: _companyController,
+                        enabled: !isMutating,
                         textCapitalization: TextCapitalization.words,
+                        textInputAction: TextInputAction.next,
                         decoration: _inputDecoration(
                           label: _legalType == LegalType.ip
                               ? 'Полное наименование ИП *'
@@ -915,32 +1281,40 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _bankNameController,
+                      enabled: !isMutating,
                       textCapitalization: TextCapitalization.words,
+                      textInputAction: TextInputAction.next,
                       decoration: _inputDecoration(
-                        label: 'Название банка *',
+                        label: 'Название банка',
                         hint: 'Например: ПАО Сбербанк',
                         icon: LucideIcons.landmark,
                       ),
-                      validator: (val) => val == null || val.trim().isEmpty
-                          ? 'Укажите название банка'
-                          : null,
+                      validator: (val) {
+                        if (!_hasAnyBankField) return null;
+                        final text = val?.trim() ?? '';
+                        if (text.length < 2) {
+                          return 'Укажите корректное название банка';
+                        }
+                        return null;
+                      },
                     ),
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _bankBikController,
+                      enabled: !isMutating,
                       keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.next,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       maxLength: 9,
                       decoration: _inputDecoration(
-                        label: 'БИК банка *',
+                        label: 'БИК банка',
                         hint: '9 цифр',
                         icon: LucideIcons.hash,
                       ).copyWith(counterText: ''),
                       validator: (val) {
-                        if (val == null || val.trim().isEmpty) {
-                          return 'Введите БИК банка';
-                        }
-                        if (val.trim().length != 9) {
+                        if (!_hasAnyBankField) return null;
+                        final text = val?.trim() ?? '';
+                        if (text.length != 9) {
                           return 'БИК должен содержать ровно 9 цифр';
                         }
                         return null;
@@ -949,20 +1323,21 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _checkingAccountController,
+                      enabled: !isMutating,
                       keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.next,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       maxLength: 20,
                       decoration: _inputDecoration(
-                        label: 'Расчетный счет (р/с) *',
+                        label: 'Расчётный счёт (р/с)',
                         hint: '20 цифр',
                         icon: LucideIcons.wallet,
                       ).copyWith(counterText: ''),
                       validator: (val) {
-                        if (val == null || val.trim().isEmpty) {
-                          return 'Введите расчетный счет';
-                        }
-                        if (val.trim().length != 20) {
-                          return 'Расчетный счет должен содержать 20 цифр';
+                        if (!_hasAnyBankField) return null;
+                        final text = val?.trim() ?? '';
+                        if (text.length != 20) {
+                          return 'Расчётный счёт должен содержать 20 цифр';
                         }
                         return null;
                       },
@@ -970,20 +1345,21 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _correspondentAccountController,
+                      enabled: !isMutating,
                       keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.next,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       maxLength: 20,
                       decoration: _inputDecoration(
-                        label: 'Корр. счет (к/с) *',
+                        label: 'Корр. счёт (к/с)',
                         hint: '20 цифр (начинается с 301)',
                         icon: LucideIcons.arrow_right_left,
                       ).copyWith(counterText: ''),
                       validator: (val) {
-                        if (val == null || val.trim().isEmpty) {
-                          return 'Введите корр. счет';
-                        }
-                        if (val.trim().length != 20) {
-                          return 'Корр. счет должен содержать 20 цифр';
+                        if (!_hasAnyBankField) return null;
+                        final text = val?.trim() ?? '';
+                        if (text.length != 20) {
+                          return 'Корр. счёт должен содержать 20 цифр';
                         }
                         return null;
                       },
@@ -998,14 +1374,16 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       'Профессиональные данные',
                       style: TextStyle(
                         fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF0F172A),
+                        fontWeight: FontWeight.w800,
+                        color: _inkPrimary,
                       ),
                     ),
                     const SizedBox(height: 16),
                     TextFormField(
                       controller: _cityController,
+                      enabled: !isMutating,
                       textCapitalization: TextCapitalization.words,
+                      textInputAction: TextInputAction.next,
                       decoration: _inputDecoration(
                         label: 'Город *',
                         hint: 'Например: Москва',
@@ -1018,7 +1396,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _addressController,
+                      enabled: !isMutating,
                       textCapitalization: TextCapitalization.sentences,
+                      textInputAction: TextInputAction.next,
                       decoration: _inputDecoration(
                         label: 'Адрес проживания *',
                         hint: 'Улица, дом',
@@ -1031,20 +1411,22 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _experienceController,
+                      enabled: !isMutating,
                       keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.next,
+                      maxLength: 2,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       decoration: _inputDecoration(
                         label: 'Опыт работы (полных лет) *',
                         hint: 'Например: 3',
                         icon: LucideIcons.calendar,
-                      ),
+                      ).copyWith(counterText: ''),
                       validator: (v) {
-                        if (v == null || v.trim().isEmpty) {
-                          return 'Укажите опыт работы';
-                        }
-                        final parsed = int.tryParse(v.trim());
-                        if (parsed == null || parsed < 0) {
-                          return 'Введите корректное число';
+                        final text = v?.trim() ?? '';
+                        if (text.isEmpty) return 'Укажите опыт работы';
+                        final parsed = int.tryParse(text);
+                        if (parsed == null || parsed < 0 || parsed > 60) {
+                          return 'Введите число от 0 до 60';
                         }
                         return null;
                       },
@@ -1052,12 +1434,13 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                     const SizedBox(height: 14),
                     TextFormField(
                       controller: _descriptionController,
+                      enabled: !isMutating,
                       maxLines: 4,
                       minLines: 2,
                       maxLength: 1000,
                       textCapitalization: TextCapitalization.sentences,
                       decoration: _inputDecoration(
-                        label: 'О себе и своем опыте',
+                        label: 'О себе и своём опыте',
                         hint: 'Расскажите о своих навыках, наличии профессионального инструмента и выполненных работах...',
                         icon: LucideIcons.file_text,
                       ),
@@ -1075,17 +1458,17 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       decoration: BoxDecoration(
                         color: Colors.white,
                         borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                        border: Border.all(color: _borderSubtle),
                       ),
                       child: SwitchListTile.adaptive(
                         contentPadding: EdgeInsets.zero,
                         activeThumbColor: Colors.white,
-                        activeTrackColor: const Color(0xFF0F172A),
+                        activeTrackColor: _inkPrimary,
                         title: const Text(
                           'Есть личный автомобиль',
                           style: TextStyle(
                             fontWeight: FontWeight.w600,
-                            color: Color(0xFF0F172A),
+                            color: _inkPrimary,
                           ),
                         ),
                         subtitle: const Text(
@@ -1093,14 +1476,18 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                           style: TextStyle(fontSize: 12.5),
                         ),
                         value: _hasVehicle,
-                        onChanged: (val) => setState(() => _hasVehicle = val),
+                        onChanged: isMutating
+                            ? null
+                            : (val) => setState(() => _hasVehicle = val),
                       ),
                     ),
                     if (_hasVehicle) ...[
                       const SizedBox(height: 14),
                       TextFormField(
                         controller: _vehicleModelController,
+                        enabled: !isMutating,
                         textCapitalization: TextCapitalization.words,
+                        textInputAction: TextInputAction.next,
                         decoration: _inputDecoration(
                           label: 'Марка и модель авто *',
                           hint: 'Например: Lada Largus',
@@ -1116,7 +1503,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       const SizedBox(height: 14),
                       TextFormField(
                         controller: _vehicleNumberController,
+                        enabled: !isMutating,
                         textCapitalization: TextCapitalization.characters,
+                        textInputAction: TextInputAction.done,
                         decoration: _inputDecoration(
                           label: 'Госномер авто *',
                           hint: 'Например: А123ВС 77',
@@ -1145,8 +1534,8 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 18,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF0F172A),
+                              fontWeight: FontWeight.w800,
+                              color: _inkPrimary,
                             ),
                           ),
                         ),
@@ -1175,40 +1564,44 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       ],
                     ),
                     const SizedBox(height: 6),
-                    Text(
+                    const Text(
                       'Отметьте специализации, по которым вы принимаете заказы',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: Colors.grey.shade600,
-                      ),
+                      style: TextStyle(fontSize: 13, color: _inkSecondary),
                     ),
                     const SizedBox(height: 12),
 
                     categoriesAsync.when(
                       loading: () => const Padding(
                         padding: EdgeInsets.symmetric(vertical: 24),
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-                      error: (err, _) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        child: Column(
-                          children: [
-                            Text(
-                              'Не удалось загрузить категории: $err',
-                              style: const TextStyle(color: Colors.red),
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: 8),
-                            OutlinedButton.icon(
-                              onPressed: () =>
-                                  ref.invalidate(categoriesTreeProvider),
-                              icon: const Icon(Icons.refresh),
-                              label: const Text('Повторить'),
-                            ),
-                          ],
+                        child: Center(
+                          child: CircularProgressIndicator(color: _inkPrimary),
                         ),
                       ),
-                      data: _buildCategoryTree,
+                      error: (err, _) {
+                        final msg = err is ApiException
+                            ? err.message
+                            : ApiException.fromDioException(err).message;
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          child: Column(
+                            children: [
+                              Text(
+                                'Не удалось загрузить категории: $msg',
+                                style: const TextStyle(color: _dangerRed),
+                                textAlign: TextAlign.center,
+                              ),
+                              const SizedBox(height: 8),
+                              OutlinedButton.icon(
+                                onPressed: () =>
+                                    ref.invalidate(categoriesTreeProvider),
+                                icon: const Icon(Icons.refresh),
+                                label: const Text('Повторить'),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                      data: (cats) => _buildCategoryTree(cats, isMutating),
                     ),
 
                     if (_errorMessage != null) ...[
@@ -1216,14 +1609,16 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                       Container(
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: Colors.red.shade50,
-                          borderRadius: BorderRadius.circular(10),
+                          color: const Color(0xFFFEF2F2),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFFFECACA)),
                         ),
                         child: Text(
                           _errorMessage!,
-                          style: TextStyle(
-                            color: Colors.red.shade800,
+                          style: const TextStyle(
+                            color: Color(0xFF991B1B),
                             fontSize: 13,
+                            fontWeight: FontWeight.w500,
                           ),
                         ),
                       ),
@@ -1237,10 +1632,12 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                             ? null
                             : _saveProfile,
                         style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF0F172A),
+                          backgroundColor: _inkPrimary,
                           foregroundColor: Colors.white,
+                          elevation: 0,
+                          shadowColor: Colors.transparent,
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
+                            borderRadius: BorderRadius.circular(14),
                           ),
                         ),
                         child: isMutating
@@ -1266,6 +1663,571 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
                 ),
               ),
             ),
+    );
+  }
+}
+
+// ============================================================
+// 6-DIGIT EMAIL OTP VERIFICATION BOTTOM SHEET
+// ============================================================
+class _EmailOtpVerificationSheet extends ConsumerStatefulWidget {
+  final String targetEmail;
+  final int initialCooldownSeconds;
+
+  const _EmailOtpVerificationSheet({
+    required this.targetEmail,
+    this.initialCooldownSeconds = 50,
+  });
+
+  @override
+  ConsumerState<_EmailOtpVerificationSheet> createState() =>
+      _EmailOtpVerificationSheetState();
+}
+
+class _EmailOtpVerificationSheetState
+    extends ConsumerState<_EmailOtpVerificationSheet> {
+  static const Color _inkPrimary = Color(0xFF0F172A);
+  static const Color _inkSecondary = Color(0xFF64748B);
+  static const Color _surfaceSubtle = Color(0xFFF8FAFC);
+  static const Color _surfaceMuted = Color(0xFFF1F5F9);
+  static const Color _borderSubtle = Color(0xFFE2E8F0);
+  static const Color _borderStrong = Color(0xFFCBD5E1);
+  static const Color _dangerRed = Color(0xFFDC2626);
+  static const Color _accentEmerald = Color(0xFF16A34A);
+
+  final _otpController = TextEditingController();
+  final _otpFocusNode = FocusNode();
+
+  Timer? _resendTimer;
+  int _resendSecondsRemaining = 0;
+  bool _isVerifying = false;
+  bool _isResending = false;
+  String _lastAutoSubmittedOtp = '';
+  String? _errorMessage;
+  String? _infoMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _otpFocusNode.addListener(_onFocusChanged);
+    _startResendTimer(widget.initialCooldownSeconds);
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _otpFocusNode.requestFocus();
+      }
+    });
+  }
+
+  void _onFocusChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _resendTimer?.cancel();
+    _otpFocusNode.removeListener(_onFocusChanged);
+    _otpFocusNode.dispose();
+    _otpController.dispose();
+    super.dispose();
+  }
+
+  void _startResendTimer([int seconds = 50]) {
+    _resendTimer?.cancel();
+    final safeSeconds = seconds.clamp(0, 300);
+    setState(() => _resendSecondsRemaining = safeSeconds);
+    if (safeSeconds <= 0) return;
+
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (_resendSecondsRemaining <= 1) {
+        timer.cancel();
+        setState(() => _resendSecondsRemaining = 0);
+      } else {
+        setState(() => _resendSecondsRemaining -= 1);
+      }
+    });
+  }
+
+  Future<void> _verifyOtp() async {
+    if (_isVerifying) return;
+    final code = _otpController.text.trim();
+    if (code.length != 6) {
+      setState(() => _errorMessage = 'Введите все 6 цифр кода из письма');
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _isVerifying = true;
+      _errorMessage = null;
+      _infoMessage = null;
+    });
+
+    try {
+      final successMessage = await ref
+          .read(profileMutationProvider.notifier)
+          .verifyContactOtp(
+            type: 'EMAIL',
+            target: widget.targetEmail,
+            otp: code,
+          );
+
+      if (!mounted) return;
+      Navigator.of(context, rootNavigator: true).pop(successMessage);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = e.message;
+        _isVerifying = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = 'Неверный или просроченный код подтверждения';
+        _isVerifying = false;
+      });
+    }
+  }
+
+  Future<void> _resendOtp() async {
+    if (_isResending || _isVerifying || _resendSecondsRemaining > 0) return;
+
+    setState(() {
+      _isResending = true;
+      _errorMessage = null;
+      _infoMessage = null;
+    });
+
+    try {
+      final res = await ref
+          .read(profileMutationProvider.notifier)
+          .resendContactOtp(type: 'EMAIL', target: widget.targetEmail);
+
+      if (!mounted) return;
+      _otpController.clear();
+      _lastAutoSubmittedOtp = '';
+      setState(() => _infoMessage = res.message);
+      _startResendTimer(res.cooldownSeconds);
+      _otpFocusNode.requestFocus();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (e.retryAfter != null && e.retryAfter! > 0) {
+        _startResendTimer(e.retryAfter!);
+      }
+      setState(() => _errorMessage = e.message);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _errorMessage = 'Не удалось отправить код повторно');
+    } finally {
+      if (mounted) {
+        setState(() => _isResending = false);
+      }
+    }
+  }
+
+  Widget _buildSixDigitBoxes() {
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _otpController,
+      builder: (context, value, _) {
+        final code = value.text;
+        final bool hasError = _errorMessage != null;
+        final bool isFocused = _otpFocusNode.hasFocus;
+
+        return Stack(
+          alignment: Alignment.center,
+          children: [
+            Row(
+              children: List.generate(6, (index) {
+                final bool isFilled = index < code.length;
+                final bool isActive =
+                    isFocused &&
+                    !_isVerifying &&
+                    (index == code.length || (code.length == 6 && index == 5));
+                final String digit = isFilled ? code[index] : '';
+
+                final Color borderColor = hasError
+                    ? const Color(0xFFEF4444)
+                    : isActive
+                    ? _inkPrimary
+                    : isFilled
+                    ? _borderStrong
+                    : _borderSubtle;
+
+                final Color fillColor = hasError
+                    ? const Color(0xFFFEF2F2)
+                    : isActive
+                    ? Colors.white
+                    : _surfaceSubtle;
+
+                return Expanded(
+                  child: Padding(
+                    padding: EdgeInsets.only(right: index == 5 ? 0 : 8),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
+                      curve: Curves.easeOutCubic,
+                      height: 54,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: fillColor,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: borderColor,
+                          width: isActive || hasError ? 1.6 : 1.0,
+                        ),
+                      ),
+                      child: isFilled
+                          ? Text(
+                              digit,
+                              style: TextStyle(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w800,
+                                color: hasError ? _dangerRed : _inkPrimary,
+                              ),
+                            )
+                          : isActive
+                          ? Container(
+                              width: 2,
+                              height: 22,
+                              decoration: BoxDecoration(
+                                color: _inkPrimary,
+                                borderRadius: BorderRadius.circular(1),
+                              ),
+                            )
+                          : const Text(
+                              '•',
+                              style: TextStyle(
+                                fontSize: 20,
+                                color: Color(0xFFCBD5E1),
+                              ),
+                            ),
+                    ),
+                  ),
+                );
+              }),
+            ),
+            Positioned.fill(
+              child: Opacity(
+                opacity: 0.0,
+                child: TextField(
+                  controller: _otpController,
+                  focusNode: _otpFocusNode,
+                  enabled: !_isVerifying,
+                  keyboardType: TextInputType.number,
+                  textInputAction: TextInputAction.done,
+                  autofillHints: const [AutofillHints.oneTimeCode],
+                  showCursor: false,
+                  enableSuggestions: false,
+                  autocorrect: false,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.digitsOnly,
+                    LengthLimitingTextInputFormatter(6),
+                  ],
+                  onTap: () {
+                    final len = _otpController.text.length;
+                    _otpController.selection = TextSelection.collapsed(
+                      offset: len,
+                    );
+                  },
+                  onChanged: (raw) {
+                    if (_errorMessage != null || _infoMessage != null) {
+                      setState(() {
+                        _errorMessage = null;
+                        _infoMessage = null;
+                      });
+                    }
+
+                    if (raw.length < 6) {
+                      _lastAutoSubmittedOtp = '';
+                      return;
+                    }
+
+                    // Automatically verify as soon as the 6th box is filled
+                    if (raw.length == 6 &&
+                        !_isVerifying &&
+                        raw != _lastAutoSubmittedOtp) {
+                      _lastAutoSubmittedOtp = raw;
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted &&
+                            !_isVerifying &&
+                            _otpController.text.trim().length == 6) {
+                          _verifyOtp();
+                        }
+                      });
+                    }
+                  },
+                  onSubmitted: (_) {
+                    if (_otpController.text.trim().length == 6) {
+                      _verifyOtp();
+                    }
+                  },
+                  decoration: const InputDecoration(
+                    border: InputBorder.none,
+                    counterText: '',
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_isVerifying,
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: EdgeInsets.only(
+            left: 22,
+            right: 22,
+            top: 14,
+            bottom: MediaQuery.viewInsetsOf(context).bottom + 24,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: _borderSubtle,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              const Text(
+                'Подтверждение Email',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w800,
+                  color: _inkPrimary,
+                  letterSpacing: -0.3,
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Мы отправили 6-значный код подтверждения на указанную почту',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  color: _inkSecondary,
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _surfaceMuted,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    widget.targetEmail,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: _inkPrimary,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+
+              // Six flat OTP digit boxes
+              _buildSixDigitBoxes(),
+
+              if (_errorMessage != null) ...[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFEF2F2),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFFECACA)),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.only(top: 1),
+                        child: Icon(
+                          LucideIcons.circle_alert,
+                          color: _dangerRed,
+                          size: 17,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _errorMessage!,
+                          style: const TextStyle(
+                            color: Color(0xFF991B1B),
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ] else if (_infoMessage != null) ...[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFECFDF5),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFA7F3D0)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        LucideIcons.circle_check,
+                        color: _accentEmerald,
+                        size: 17,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _infoMessage!,
+                          style: const TextStyle(
+                            color: Color(0xFF065F46),
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+
+              const SizedBox(height: 18),
+
+              // Red Resend Countdown Timer / Resend CTA
+              Center(
+                child: _resendSecondsRemaining > 0
+                    ? Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFEF2F2),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              LucideIcons.clock,
+                              size: 14,
+                              color: _dangerRed,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              'Повторная отправка через $_resendSecondsRemaining сек.',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: _dangerRed,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : TextButton.icon(
+                        onPressed: (_isResending || _isVerifying)
+                            ? null
+                            : _resendOtp,
+                        icon: _isResending
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(LucideIcons.refresh_cw, size: 15),
+                        label: const Text(
+                          'Отправить код повторно',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+              ),
+
+              const SizedBox(height: 18),
+
+              // Primary Verify CTA
+              SizedBox(
+                height: 50,
+                child: ElevatedButton(
+                  onPressed: _isVerifying ? null : _verifyOtp,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _inkPrimary,
+                    foregroundColor: Colors.white,
+                    disabledBackgroundColor: const Color(0xFF94A3B8),
+                    elevation: 0,
+                    shadowColor: Colors.transparent,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  child: _isVerifying
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Text(
+                          'Подтвердить Email',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              TextButton(
+                onPressed: _isVerifying
+                    ? null
+                    : () => Navigator.of(context, rootNavigator: true).pop(),
+                child: const Text(
+                  'Подтвердить позже',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    color: _inkSecondary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

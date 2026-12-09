@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -14,8 +15,13 @@ class JobListScreen extends ConsumerWidget {
 
   const JobListScreen({super.key, required this.status});
 
+  static const Color _inkPrimary = Color(0xFF0F172A);
+  static const Color _inkSecondary = Color(0xFF64748B);
+  static const Color _surfaceCanvas = Color(0xFFF8FAFC);
+  static const Color _borderSubtle = Color(0xFFE2E8F0);
+
   String _normalizeStatus(String raw) {
-    switch (raw.toUpperCase()) {
+    switch (raw.trim().toUpperCase()) {
       case 'INCOMING':
       case 'ACCEPTED':
         return 'ACCEPTED';
@@ -54,18 +60,17 @@ class JobListScreen extends ConsumerWidget {
       case 'DISPUTED':
         return 'Спорные ситуации';
       case 'REFUSED':
-        return 'Отклоненные заказы';
+        return 'Отклонённые заказы';
       case 'CANCELLED':
-        return 'Отмененные заказы';
+        return 'Отменённые заказы';
       default:
         return 'Задания';
     }
   }
 
   Future<void> _safeRefresh(WidgetRef ref, String normalizedStatus) async {
-    ref.invalidate(jobsByStatusProvider(normalizedStatus));
     try {
-      await ref.read(jobsByStatusProvider(normalizedStatus).future);
+      await ref.refresh(jobsByStatusProvider(normalizedStatus).future);
     } catch (_) {
       // Error state is rendered by jobsAsync.when
     }
@@ -75,24 +80,26 @@ class JobListScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final normalizedStatus = _normalizeStatus(status);
     final jobsAsync = ref.watch(jobsByStatusProvider(normalizedStatus));
+    final bool isBusyRefreshing = jobsAsync.isRefreshing || jobsAsync.isLoading;
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF8FAFC),
+      backgroundColor: _surfaceCanvas,
       appBar: AppBar(
-        title: Text(
-          _getTitle(normalizedStatus),
-          style: const TextStyle(
-            fontWeight: FontWeight.bold,
-            fontSize: 18,
-            color: Color(0xFF0F172A),
-          ),
-        ),
+        centerTitle: false,
+        titleSpacing: 4,
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
         elevation: 0,
+        scrolledUnderElevation: 0,
+        systemOverlayStyle: SystemUiOverlayStyle.dark,
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1, color: _borderSubtle),
+        ),
         leading: IconButton(
-          icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
+          tooltip: 'Назад',
+          icon: const Icon(LucideIcons.arrow_left, color: _inkPrimary),
           onPressed: () {
             if (context.canPop()) {
               context.pop();
@@ -101,44 +108,111 @@ class JobListScreen extends ConsumerWidget {
             }
           },
         ),
+        title: Text(
+          _getTitle(normalizedStatus),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            fontWeight: FontWeight.w800,
+            fontSize: 18,
+            letterSpacing: -0.2,
+            color: _inkPrimary,
+          ),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Обновить',
+            onPressed: isBusyRefreshing
+                ? null
+                : () => _safeRefresh(ref, normalizedStatus),
+            icon: isBusyRefreshing
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: _inkPrimary,
+                    ),
+                  )
+                : const Icon(
+                    LucideIcons.refresh_cw,
+                    size: 19,
+                    color: _inkPrimary,
+                  ),
+          ),
+          const SizedBox(width: 6),
+        ],
       ),
       body: RefreshIndicator(
-        color: const Color(0xFF0F172A),
+        color: _inkPrimary,
         onRefresh: () => _safeRefresh(ref, normalizedStatus),
         child: jobsAsync.when(
-          loading: () => const Center(child: CircularProgressIndicator()),
-          error: (err, _) => GlobalErrorWidget(
-            message: ApiException.fromDioException(err).message,
-            onRetry: () => _safeRefresh(ref, normalizedStatus),
+          loading: () => const Center(
+            child: CircularProgressIndicator(color: _inkPrimary),
           ),
+          error: (err, _) {
+            final message = err is ApiException
+                ? err.message
+                : ApiException.fromDioException(err).message;
+            return LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: GlobalErrorWidget(
+                    message: message,
+                    onRetry: () => _safeRefresh(ref, normalizedStatus),
+                  ),
+                ),
+              ),
+            );
+          },
           data: (paginated) {
             final jobs = paginated.jobs;
 
             if (jobs.isEmpty) {
-              return ListView(
-                physics: const AlwaysScrollableScrollPhysics(),
-                children: [
-                  SizedBox(height: MediaQuery.sizeOf(context).height * 0.25),
-                  Center(
-                    child: Column(
-                      children: [
-                        Icon(
-                          LucideIcons.folder_open,
-                          size: 64,
-                          color: Colors.grey.shade400,
+              return LayoutBuilder(
+                builder: (context, constraints) => SingleChildScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight,
+                    ),
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(18),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: _borderSubtle),
+                              ),
+                              child: const Icon(
+                                LucideIcons.folder_open,
+                                size: 40,
+                                color: Color(0xFF94A3B8),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            const Text(
+                              'В этой категории пока нет заданий',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w600,
+                                color: _inkSecondary,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 16),
-                        Text(
-                          'В этой категории пока нет заданий',
-                          style: TextStyle(
-                            fontSize: 16,
-                            color: Colors.grey.shade600,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
-                ],
+                ),
               );
             }
 
@@ -167,125 +241,149 @@ class _JobCard extends StatelessWidget {
 
   const _JobCard({required this.job, required this.onTap});
 
+  String _formatAddress(JobModel job) {
+    final parts = [
+      job.city.trim(),
+      job.pickupAddress.trim(),
+    ].where((s) => s.isNotEmpty).toList();
+    return parts.isEmpty ? 'Адрес не указан' : parts.join(', ');
+  }
+
   @override
   Widget build(BuildContext context) {
     final localCreated = job.createdAt?.toLocal();
     final dateStr = localCreated != null
         ? '${localCreated.day.toString().padLeft(2, '0')}.${localCreated.month.toString().padLeft(2, '0')}.${localCreated.year}'
         : '';
+    final addressText = _formatAddress(job);
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      decoration: BoxDecoration(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(18),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Expanded(
-                    child: Text(
-                      job.displayTitle,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 16,
-                        color: Color(0xFF0F172A),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: const BorderSide(color: Color(0xFFE2E8F0)),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        job.displayTitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 16,
+                          color: Color(0xFF0F172A),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    '${job.budget.toStringAsFixed(0)} ₽',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w900,
-                      color: Color(0xFF10B981),
-                      fontSize: 17,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: job.isCashJob
-                      ? const Color(0xFFECFDF5)
-                      : const Color(0xFFEFF6FF),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      job.isCashJob
-                          ? LucideIcons.banknote
-                          : LucideIcons.credit_card,
-                      size: 13,
-                      color: job.isCashJob
-                          ? const Color(0xFF059669)
-                          : const Color(0xFF2563EB),
-                    ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 10),
                     Text(
-                      job.isCashJob ? 'Наличные' : 'Карта онлайн',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
+                      '${job.budget.toStringAsFixed(0)} ₽',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w900,
+                        color: Color(0xFF10B981),
+                        fontSize: 17,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: job.isCashJob
+                        ? const Color(0xFFECFDF5)
+                        : const Color(0xFFEFF6FF),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        job.isCashJob
+                            ? LucideIcons.banknote
+                            : LucideIcons.credit_card,
+                        size: 13,
                         color: job.isCashJob
                             ? const Color(0xFF059669)
                             : const Color(0xFF2563EB),
                       ),
-                    ),
-                  ],
-                ),
-              ),
-              if (job.description.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  job.description,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: Colors.grey.shade700, fontSize: 13.5),
-                ),
-              ],
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  const Icon(LucideIcons.map_pin, size: 15, color: Colors.blue),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      '${job.city.isNotEmpty ? '${job.city}, ' : ''}${job.pickupAddress}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: Colors.grey.shade600,
-                        fontSize: 13,
+                      const SizedBox(width: 4),
+                      Text(
+                        job.isCashJob ? 'Наличные' : 'Карта онлайн',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: job.isCashJob
+                              ? const Color(0xFF059669)
+                              : const Color(0xFF2563EB),
+                        ),
                       ),
+                    ],
+                  ),
+                ),
+                if (job.description.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    job.description,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFF475569),
+                      fontSize: 13.5,
+                      height: 1.35,
                     ),
                   ),
-                  if (dateStr.isNotEmpty) ...[
-                    const SizedBox(width: 8),
-                    Text(
-                      dateStr,
-                      style: TextStyle(
-                        color: Colors.grey.shade400,
-                        fontSize: 12,
+                ],
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    const Icon(
+                      LucideIcons.map_pin,
+                      size: 15,
+                      color: Color(0xFF2563EB),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        addressText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFF64748B),
+                          fontSize: 13,
+                        ),
                       ),
                     ),
+                    if (dateStr.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        dateStr,
+                        style: const TextStyle(
+                          color: Color(0xFF94A3B8),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
                   ],
-                ],
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
         ),
       ),

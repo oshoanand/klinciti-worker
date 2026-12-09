@@ -606,50 +606,50 @@ class ProfileDrawer extends ConsumerWidget {
                 children: [
                   if (isAuthenticated) ...[
                     // Cash-blocked alert banner
-                    if (wallet != null && wallet.isCashBlocked) ...[
-                      InkWell(
-                        onTap: () =>
-                            _closeAndPush(context, AppRoutes.workerWallet),
-                        borderRadius: BorderRadius.circular(14),
-                        child: Container(
-                          margin: const EdgeInsets.only(bottom: 16),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 11,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFFEF2F2),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(color: const Color(0xFFFCA5A5)),
-                          ),
-                          child: Row(
-                            children: [
-                              const Icon(
-                                LucideIcons.triangle_alert,
-                                size: 17,
-                                color: Color(0xFFB91C1C),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'Приём наличных ограничен • Долг ${formatRubFromKopeks(wallet.debtKopeks)}',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: Color(0xFFB91C1C),
-                                  ),
-                                ),
-                              ),
-                              const Icon(
-                                LucideIcons.chevron_right,
-                                size: 16,
-                                color: Color(0xFFB91C1C),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
+                    // if (wallet != null && wallet.isCashBlocked) ...[
+                    //   InkWell(
+                    //     onTap: () =>
+                    //         _closeAndPush(context, AppRoutes.workerWallet),
+                    //     borderRadius: BorderRadius.circular(14),
+                    //     child: Container(
+                    //       margin: const EdgeInsets.only(bottom: 16),
+                    //       padding: const EdgeInsets.symmetric(
+                    //         horizontal: 12,
+                    //         vertical: 11,
+                    //       ),
+                    //       decoration: BoxDecoration(
+                    //         color: const Color(0xFFFEF2F2),
+                    //         borderRadius: BorderRadius.circular(14),
+                    //         border: Border.all(color: const Color(0xFFFCA5A5)),
+                    //       ),
+                    //       child: Row(
+                    //         children: [
+                    //           const Icon(
+                    //             LucideIcons.triangle_alert,
+                    //             size: 17,
+                    //             color: Color(0xFFB91C1C),
+                    //           ),
+                    //           const SizedBox(width: 8),
+                    //           Expanded(
+                    //             child: Text(
+                    //               'Приём наличных ограничен • Долг ${formatRubFromKopeks(wallet.debtKopeks)}',
+                    //               style: const TextStyle(
+                    //                 fontSize: 12,
+                    //                 fontWeight: FontWeight.w600,
+                    //                 color: Color(0xFFB91C1C),
+                    //               ),
+                    //             ),
+                    //           ),
+                    //           const Icon(
+                    //             LucideIcons.chevron_right,
+                    //             size: 16,
+                    //             color: Color(0xFFB91C1C),
+                    //           ),
+                    //         ],
+                    //       ),
+                    //     ),
+                    //   ),
+                    // ],
 
                     const _SectionHeader(title: 'Профиль и заказы'),
                     _MenuGroupCard(

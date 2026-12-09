@@ -55,6 +55,13 @@ const _restrictedPrefixes = <String>[
   ..._registrationRoutes,
 ];
 
+String _extractUserId(UserMap? user) {
+  if (user == null) return '';
+  return (user['id'] ?? user['user_id'] ?? user['userId'] ?? '')
+      .toString()
+      .trim();
+}
+
 bool _matchesRoutePrefix(String location, String prefix) {
   return location == prefix || location.startsWith('$prefix/');
 }
@@ -71,7 +78,10 @@ bool _isRegistrationLocation(String location) {
 String? _sanitizeFromRedirect(String? rawFrom) {
   if (rawFrom == null) return null;
   final trimmed = rawFrom.trim();
-  if (trimmed.isEmpty || !trimmed.startsWith('/') || trimmed.startsWith('//')) {
+  if (trimmed.isEmpty ||
+      !trimmed.startsWith('/') ||
+      trimmed.startsWith('//') ||
+      trimmed.contains('\\')) {
     return null;
   }
 
@@ -81,6 +91,10 @@ String? _sanitizeFromRedirect(String? rawFrom) {
   }
 
   final path = parsed.path;
+  if (path.split('/').contains('..')) {
+    return null;
+  }
+
   if (_matchesRoutePrefix(path, AppRoutes.login) ||
       _matchesRoutePrefix(path, AppRoutes.onboarding)) {
     return null;
@@ -95,8 +109,8 @@ String? _sanitizeFromRedirect(String? rawFrom) {
   return parsed.hasQuery ? '$path?${parsed.query}' : path;
 }
 
-/// Notifies GoRouter to re-evaluate `redirect` when onboarding, auth, or worker
-/// moderation status changes without destroying the GoRouter navigation stack.
+/// Notifies GoRouter to re-evaluate `redirect` when onboarding, auth, user ID,
+/// or worker moderation status changes without destroying the navigation stack.
 class _RouterRefreshNotifier extends ChangeNotifier {
   final List<ProviderSubscription<dynamic>> _subscriptions = [];
 
@@ -116,12 +130,14 @@ class _RouterRefreshNotifier extends ChangeNotifier {
         (_, __) => notifyListeners(),
       ),
       ref.listen<UserMap?>(currentUserProvider, (prev, next) {
+        final prevId = _extractUserId(prev);
+        final nextId = _extractUserId(next);
         final prevAuth = prev?['auth_status'] ?? prev?['authStatus'];
         final nextAuth = next?['auth_status'] ?? next?['authStatus'];
         final prevStep = prev?['onboardingStep'];
         final nextStep = next?['onboardingStep'];
 
-        if (prevAuth != nextAuth || prevStep != nextStep) {
+        if (prevId != nextId || prevAuth != nextAuth || prevStep != nextStep) {
           notifyListeners();
         }
       }),
@@ -158,7 +174,8 @@ String? _evaluateRedirect(
 
   final isAuthenticated = ref.read(isAuthenticatedProvider);
   final currentUser = ref.read(currentUserProvider);
-  final hasValidSession = isAuthenticated && currentUser != null;
+  final hasValidSession =
+      isAuthenticated && _extractUserId(currentUser).isNotEmpty;
 
   // 2. Protect restricted routes when unauthenticated (preserve deep link)
   if (_isRestrictedLocation(location) && !hasValidSession) {
@@ -167,7 +184,7 @@ String? _evaluateRedirect(
   }
 
   // 3. Authenticated user routing & onboarding/moderation/account-status guard
-  if (hasValidSession) {
+  if (hasValidSession && currentUser != null) {
     final modStatus = ref.read(workerModerationStatusProvider);
     final needsOnboarding = ref.read(requiresWorkerOnboardingProvider);
     final authStatus =
@@ -332,8 +349,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
         path: AppRoutes.paymentMethods,
-        builder: (context, state) =>
-            const LinkedCardsScreen(isWorkerPayoutMode: true),
+        builder: (context, state) => const LinkedCardsScreen(),
       ),
       GoRoute(
         parentNavigatorKey: rootNavigatorKey,
@@ -347,21 +363,20 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state) {
           return Consumer(
             builder: (context, ref, _) {
-              final user = ref.watch(currentUserProvider);
-              final workerId =
-                  (user?['id'] ?? user?['user_id'] ?? user?['userId'] ?? '')
-                      .toString()
-                      .trim();
-
+              final workerId = _extractUserId(ref.watch(currentUserProvider));
               if (workerId.isEmpty) {
                 return const Scaffold(
+                  backgroundColor: Color(0xFFF8FAFC),
                   body: Center(
                     child: CircularProgressIndicator(color: Color(0xFF0F172A)),
                   ),
                 );
               }
 
-              return WorkerWalletScreen(workerId: workerId);
+              return WorkerWalletScreen(
+                key: ValueKey(workerId),
+                workerId: workerId,
+              );
             },
           );
         },
@@ -513,7 +528,12 @@ class _WorkerRouteNotFoundScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
-      appBar: AppBar(title: const Text('Страница не найдена')),
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
+        elevation: 0,
+        title: const Text('Страница не найдена'),
+      ),
       body: Center(
         child: Padding(
           padding: const EdgeInsets.all(24),

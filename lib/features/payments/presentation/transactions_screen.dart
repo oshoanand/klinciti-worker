@@ -1,9 +1,14 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
+import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
+import '../../../shared/widgets/global_error_widget.dart';
+import '../../wallet/data/worker_wallet_models.dart' show formatRubFromKopeks;
 import '../providers/payment_provider.dart';
 
 class WorkerTransactionsScreen extends ConsumerStatefulWidget {
@@ -16,7 +21,13 @@ class WorkerTransactionsScreen extends ConsumerStatefulWidget {
 
 class _WorkerTransactionsScreenState
     extends ConsumerState<WorkerTransactionsScreen> {
+  static const Color _inkPrimary = Color(0xFF0F172A);
+  static const Color _inkSecondary = Color(0xFF64748B);
+  static const Color _surfaceCanvas = Color(0xFFF8FAFC);
+  static const Color _borderSubtle = Color(0xFFE2E8F0);
+
   String _selectedDirection = 'ALL'; // 'ALL' | 'INCOMING' | 'OUTGOING'
+  bool _isRefreshing = false;
 
   static const List<({String id, String label})> _filters = [
     (id: 'ALL', label: 'Все'),
@@ -24,175 +35,226 @@ class _WorkerTransactionsScreenState
     (id: 'OUTGOING', label: 'Списания'),
   ];
 
+  void _handleBack() {
+    if (context.canPop()) {
+      context.pop();
+    } else {
+      context.go(AppRoutes.home);
+    }
+  }
+
+  Future<void> _refresh({bool showLoading = false}) async {
+    if (_isRefreshing) return;
+    setState(() => _isRefreshing = true);
+    try {
+      await ref
+          .read(workerTransactionsProvider(_selectedDirection).notifier)
+          .refresh(showLoading: showLoading);
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshing = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final txAsync = ref.watch(workerTransactionsProvider(_selectedDirection));
+    final bool isBusy =
+        _isRefreshing || txAsync.isLoading || txAsync.isRefreshing;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF8FAFC),
+      backgroundColor: _surfaceCanvas,
       appBar: AppBar(
+        centerTitle: false,
+        titleSpacing: 4,
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
         elevation: 0,
+        scrolledUnderElevation: 0,
+        systemOverlayStyle: SystemUiOverlayStyle.dark,
         leading: IconButton(
-          icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
-          onPressed: () => context.pop(),
+          tooltip: 'Назад',
+          icon: const Icon(LucideIcons.arrow_left, color: _inkPrimary),
+          onPressed: _handleBack,
         ),
         title: const Text(
           'Транзакции',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF0F172A),
+            fontWeight: FontWeight.w800,
+            letterSpacing: -0.2,
+            color: _inkPrimary,
           ),
         ),
         actions: [
           IconButton(
-            icon: const Icon(
-              LucideIcons.refresh_cw,
-              size: 18,
-              color: Color(0xFF0F172A),
-            ),
             tooltip: 'Обновить',
-            onPressed: () => ref
-                .read(workerTransactionsProvider(_selectedDirection).notifier)
-                .refresh(),
+            onPressed: isBusy ? null : () => _refresh(showLoading: false),
+            icon: isBusy
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: _inkPrimary,
+                    ),
+                  )
+                : const Icon(
+                    LucideIcons.refresh_cw,
+                    size: 18,
+                    color: _inkPrimary,
+                  ),
           ),
+          const SizedBox(width: 6),
         ],
       ),
       body: Column(
         children: [
-          // Filter bar (All / Incoming / Outgoing)
+          // Horizontally scrollable filter bar (All / Incoming / Outgoing)
           Container(
-            color: Colors.white,
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
-            child: Row(
-              children: _filters.map((filter) {
-                final isSelected = _selectedDirection == filter.id;
-                return Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(filter.label),
-                    selected: isSelected,
-                    onSelected: (selected) {
-                      if (selected && _selectedDirection != filter.id) {
-                        setState(() => _selectedDirection = filter.id);
-                      }
-                    },
-                    backgroundColor: const Color(0xFFF1F5F9),
-                    selectedColor: const Color(0xFF0F172A),
-                    side: BorderSide.none,
-                    labelStyle: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: isSelected
-                          ? Colors.white
-                          : const Color(0xFF475569),
+            width: double.infinity,
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              border: Border(bottom: BorderSide(color: _borderSubtle)),
+            ),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Row(
+                children: _filters.map((filter) {
+                  final isSelected = _selectedDirection == filter.id;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(filter.label),
+                      selected: isSelected,
+                      showCheckmark: false,
+                      onSelected: (selected) {
+                        if (selected && _selectedDirection != filter.id) {
+                          setState(() => _selectedDirection = filter.id);
+                        }
+                      },
+                      backgroundColor: const Color(0xFFF1F5F9),
+                      selectedColor: _inkPrimary,
+                      side: BorderSide.none,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      labelStyle: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: isSelected
+                            ? Colors.white
+                            : const Color(0xFF475569),
+                      ),
                     ),
-                  ),
-                );
-              }).toList(),
+                  );
+                }).toList(),
+              ),
             ),
           ),
 
           Expanded(
             child: RefreshIndicator(
-              color: const Color(0xFF0F172A),
-              onRefresh: () => ref
-                  .read(workerTransactionsProvider(_selectedDirection).notifier)
-                  .refresh(),
+              color: _inkPrimary,
+              onRefresh: () => _refresh(showLoading: false),
               child: txAsync.when(
                 loading: () => const Center(
-                  child: CircularProgressIndicator(color: Color(0xFF0F172A)),
+                  child: CircularProgressIndicator(color: _inkPrimary),
                 ),
-                error: (err, _) => Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          LucideIcons.circle_alert,
-                          color: Colors.red,
-                          size: 38,
+                error: (err, _) {
+                  final message = err is ApiException
+                      ? err.message
+                      : ApiException.fromDioException(err).message;
+                  return LayoutBuilder(
+                    builder: (context, constraints) => SingleChildScrollView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          minHeight: constraints.maxHeight,
                         ),
-                        const SizedBox(height: 12),
-                        Text(
-                          'Ошибка загрузки: $err',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: Color(0xFF475569)),
+                        child: GlobalErrorWidget(
+                          message: message,
+                          onRetry: () => _refresh(showLoading: true),
                         ),
-                        const SizedBox(height: 14),
-                        OutlinedButton.icon(
-                          onPressed: () => ref
-                              .read(
-                                workerTransactionsProvider(_selectedDirection)
-                                    .notifier,
-                              )
-                              .refresh(),
-                          icon: const Icon(LucideIcons.refresh_cw, size: 15),
-                          label: const Text('Повторить'),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
-                ),
+                  );
+                },
                 data: (paginated) {
                   if (paginated.items.isEmpty) {
-                    return ListView(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      children: [
-                        const SizedBox(height: 100),
-                        Center(
-                          child: Column(
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.all(18),
-                                decoration: BoxDecoration(
-                                  color: Colors.grey.shade100,
-                                  shape: BoxShape.circle,
-                                ),
-                                child: Icon(
-                                  LucideIcons.arrow_left_right,
-                                  size: 36,
-                                  color: Colors.grey.shade400,
-                                ),
+                    return LayoutBuilder(
+                      builder: (context, constraints) => SingleChildScrollView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minHeight: constraints.maxHeight,
+                          ),
+                          child: Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(18),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(color: _borderSubtle),
+                                    ),
+                                    child: const Icon(
+                                      LucideIcons.arrow_left_right,
+                                      size: 36,
+                                      color: Color(0xFF94A3B8),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 14),
+                                  const Text(
+                                    'Транзакций пока нет',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: _inkPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  const Text(
+                                    'Здесь будет отображаться история ваших выплат и списаний.',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      color: _inkSecondary,
+                                      height: 1.4,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(height: 14),
-                              const Text(
-                                'Транзакций пока нет',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold,
-                                  color: Color(0xFF0F172A),
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              const Text(
-                                'Здесь будет отображаться история ваших выплат и списаний.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: Color(0xFF64748B),
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
-                      ],
+                      ),
                     );
                   }
 
+                  final loadedCount = paginated.items.length;
+                  final displayTotal = paginated.total >= loadedCount
+                      ? paginated.total
+                      : loadedCount;
+
                   return ListView.builder(
                     physics: const AlwaysScrollableScrollPhysics(),
-                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-                    itemCount:
-                        paginated.items.length + (paginated.hasMore ? 1 : 0),
+                    padding: EdgeInsets.fromLTRB(16, 16, 16, bottomInset + 28),
+                    itemCount: loadedCount + (paginated.hasMore ? 1 : 0),
                     itemBuilder: (context, index) {
-                      // Bottom "Load More" button
-                      if (index == paginated.items.length) {
+                      if (index == loadedCount) {
                         return Padding(
-                          padding: const EdgeInsets.only(top: 12),
+                          padding: const EdgeInsets.only(top: 10),
                           child: SizedBox(
                             width: double.infinity,
                             height: 48,
@@ -207,7 +269,7 @@ class _WorkerTransactionsScreenState
                                         )
                                         .loadMore(),
                               style: OutlinedButton.styleFrom(
-                                foregroundColor: const Color(0xFF0F172A),
+                                foregroundColor: _inkPrimary,
                                 side: const BorderSide(
                                   color: Color(0xFFCBD5E1),
                                 ),
@@ -222,11 +284,13 @@ class _WorkerTransactionsScreenState
                                       height: 20,
                                       child: CircularProgressIndicator(
                                         strokeWidth: 2,
-                                        color: Color(0xFF0F172A),
+                                        color: _inkPrimary,
                                       ),
                                     )
                                   : Text(
-                                      'Загрузить ещё (${paginated.items.length} из ${paginated.total})',
+                                      'Загрузить ещё ($loadedCount из $displayTotal)',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -236,7 +300,15 @@ class _WorkerTransactionsScreenState
                         );
                       }
 
-                      return _TransactionTile(tx: paginated.items[index]);
+                      final tx = paginated.items[index];
+                      final jobId = tx.jobId?.trim();
+                      return _TransactionTile(
+                        tx: tx,
+                        onTap: (jobId != null && jobId.isNotEmpty)
+                            ? () =>
+                                  context.push('${AppRoutes.jobDetail}/$jobId')
+                            : null,
+                      );
                     },
                   );
                 },
@@ -251,8 +323,9 @@ class _WorkerTransactionsScreenState
 
 class _TransactionTile extends StatelessWidget {
   final WorkerTransactionModel tx;
+  final VoidCallback? onTap;
 
-  const _TransactionTile({required this.tx});
+  const _TransactionTile({required this.tx, this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -261,122 +334,187 @@ class _TransactionTile extends StatelessWidget {
         ? const Color(0xFF16A34A)
         : const Color(0xFFDC2626);
     final sign = isIncoming ? '+' : '−';
+    final amountKopeks = (tx.amount.abs() * 100).round();
+    final formattedAmount = '$sign${formatRubFromKopeks(amountKopeks)}';
+
     final dateStr = tx.createdAt != null
         ? DateFormat('dd.MM.yyyy, HH:mm').format(tx.createdAt!.toLocal())
-        : '';
+        : '—';
 
-    final shortJobId = tx.jobId != null && tx.jobId!.length >= 8
-        ? '#${tx.jobId!.substring(0, 8)}'
-        : '';
+    final rawJobId = tx.jobId?.trim() ?? '';
+    final shortJobId = rawJobId.isEmpty
+        ? ''
+        : '#${rawJobId.length > 8 ? rawJobId.substring(0, 8) : rawJobId}';
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
+    final hasError =
+        tx.errorMessage != null && tx.errorMessage!.trim().isNotEmpty;
+    final hasJobDesc =
+        tx.jobDescription != null && tx.jobDescription!.trim().isNotEmpty;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFE2E8F0)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Direction Icon
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: accentColor.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(
-              isIncoming
-                  ? LucideIcons.arrow_down_left
-                  : LucideIcons.arrow_up_right,
-              size: 20,
-              color: accentColor,
-            ),
-          ),
-          const SizedBox(width: 12),
-
-          // Title, Job Ref & Date
-          Expanded(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: Color(0xFFE2E8F0)),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  tx.title,
-                  style: const TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF0F172A),
-                  ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Direction Icon
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: accentColor.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        isIncoming
+                            ? LucideIcons.arrow_down_left
+                            : LucideIcons.arrow_up_right,
+                        size: 20,
+                        color: accentColor,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+
+                    // Title, Job Ref & Date
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            tx.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                          if (shortJobId.isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              hasJobDesc
+                                  ? 'Заказ $shortJobId • ${tx.jobDescription!.trim()}'
+                                  : 'Заказ $shortJobId',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: Color(0xFF64748B),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 4),
+                          Text(
+                            dateStr,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: Color(0xFF94A3B8),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+
+                    // Amount & Status Badge
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          formattedAmount,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: accentColor,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        _buildStatusBadge(tx.status),
+                      ],
+                    ),
+                  ],
                 ),
-                if (shortJobId.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    'Заказ $shortJobId',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      color: Color(0xFF64748B),
+                if (hasError) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFEF2F2),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFFECACA)),
+                    ),
+                    child: Text(
+                      tx.errorMessage!.trim(),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF991B1B),
+                        height: 1.35,
+                      ),
                     ),
                   ),
                 ],
-                const SizedBox(height: 4),
-                Text(
-                  dateStr,
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    color: Color(0xFF94A3B8),
-                  ),
-                ),
               ],
             ),
           ),
-
-          // Amount & Status Badge
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                '$sign${tx.amount.toStringAsFixed(0)} ₽',
-                style: TextStyle(
-                  fontSize: 15.5,
-                  fontWeight: FontWeight.w800,
-                  color: accentColor,
-                ),
-              ),
-              const SizedBox(height: 6),
-              _buildStatusBadge(tx.status),
-            ],
-          ),
-        ],
+        ),
       ),
     );
   }
 
   Widget _buildStatusBadge(String status) {
-    Color color;
-    String label;
+    final Color color;
+    final String label;
 
-    switch (status) {
+    switch (status.trim().toUpperCase()) {
       case 'COMPLETED':
+      case 'CONFIRMED':
+      case 'PAID':
       case 'PAID_OUT':
+      case 'CAPTURED':
       case 'SUCCEEDED':
       case 'ACCRUED':
-        color = Colors.teal;
+        color = const Color(0xFF0D9488);
         label = 'Выполнено';
         break;
       case 'PROCESSING':
       case 'PENDING':
-        color = Colors.orange;
+      case 'AUTHORIZED':
+      case 'NEW':
+        color = const Color(0xFFD97706);
         label = 'В обработке';
+        break;
+      case 'CANCELED':
+      case 'CANCELLED':
+      case 'REVERSED':
+        color = const Color(0xFF64748B);
+        label = 'Отменено';
         break;
       case 'FAILED':
       case 'REJECTED':
-        color = Colors.red;
+        color = const Color(0xFFDC2626);
         label = 'Ошибка';
         break;
       default:
-        color = Colors.blueGrey;
+        color = const Color(0xFF64748B);
         label = status;
     }
 
@@ -390,7 +528,7 @@ class _TransactionTile extends StatelessWidget {
         label,
         style: TextStyle(
           fontSize: 10.5,
-          fontWeight: FontWeight.bold,
+          fontWeight: FontWeight.w700,
           color: color,
         ),
       ),

@@ -12,15 +12,38 @@ import '../data/profile_model.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 
+String _extractUserId(Map<String, dynamic>? user) {
+  if (user == null) return '';
+  return (user['id'] ?? user['user_id'] ?? user['userId'] ?? '')
+      .toString()
+      .trim();
+}
+
 class ProfileUpdateResult {
   final String message;
   final bool emailOtpSent;
   final bool phoneOtpSent;
+  final String? pendingEmail;
+  final String? pendingMobile;
+  final int otpCooldownSeconds;
 
   const ProfileUpdateResult({
     required this.message,
     this.emailOtpSent = false,
     this.phoneOtpSent = false,
+    this.pendingEmail,
+    this.pendingMobile,
+    this.otpCooldownSeconds = 50,
+  });
+}
+
+class ContactOtpResendResult {
+  final String message;
+  final int cooldownSeconds;
+
+  const ContactOtpResendResult({
+    required this.message,
+    this.cooldownSeconds = 50,
   });
 }
 
@@ -31,12 +54,10 @@ final workerProfileProvider = FutureProvider.autoDispose<WorkerProfileModel>((
   ref,
 ) async {
   final isAuthenticated = ref.watch(isAuthenticatedProvider);
-  final userId = ref.watch(
-    currentUserProvider.select((u) => u?['id']?.toString().trim()),
-  );
+  final userId = ref.watch(currentUserProvider.select(_extractUserId));
   ref.watch(authSessionEpochProvider);
 
-  if (!isAuthenticated || userId == null || userId.isEmpty) {
+  if (!isAuthenticated || userId.isEmpty) {
     return Completer<WorkerProfileModel>().future;
   }
 
@@ -47,6 +68,7 @@ final workerProfileProvider = FutureProvider.autoDispose<WorkerProfileModel>((
     final JsonMap map = raw is Map ? JsonMap.from(raw) : JsonMap();
     return WorkerProfileModel.fromJson(map);
   } catch (e) {
+    if (e is ApiException) rethrow;
     throw ApiException.fromDioException(e);
   }
 });
@@ -64,6 +86,7 @@ final profileMutationProvider =
 
 class ProfileMutationNotifier extends StateNotifier<bool> {
   final Ref _ref;
+  bool _isVerifyingContact = false;
 
   ProfileMutationNotifier(this._ref) : super(false);
 
@@ -76,6 +99,7 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
       final JsonMap map = raw is Map ? JsonMap.from(raw) : JsonMap();
       return WorkerProfileModel.fromJson(map);
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -86,7 +110,8 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
       throw ApiException('Сохранение уже выполняется');
     }
 
-    final expectedUserId = _ref.read(currentUserProvider)?['id']?.toString();
+    final startEpoch = _ref.read(authSessionEpochProvider);
+    final expectedUserId = _extractUserId(_ref.read(currentUserProvider));
     final keepAliveLink = _ref.keepAlive();
     state = true;
 
@@ -94,60 +119,84 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
       final api = _ref.read(apiClientProvider);
       final response = await api.dio.patch('/workers/profile', data: payload);
 
-      _ref.invalidate(workerProfileProvider);
-
-      // Sync updated fields into currentUserProvider & secure storage if still same user
-      final currentUser = _ref.read(currentUserProvider);
-      if (currentUser != null &&
-          (expectedUserId == null ||
-              currentUser['id']?.toString() == expectedUserId)) {
-        final effectiveLast = payload.containsKey('lastName')
-            ? payload['lastName']
-            : currentUser['last_name'];
-        final effectiveFirst = payload.containsKey('firstName')
-            ? payload['firstName']
-            : currentUser['first_name'];
-        final effectiveMiddle = payload.containsKey('middleName')
-            ? payload['middleName']
-            : currentUser['middle_name'];
-
-        final updatedName = [effectiveLast, effectiveFirst, effectiveMiddle]
-            .where((s) => s != null && s.toString().trim().isNotEmpty)
-            .map((s) => s.toString().trim())
-            .join(' ');
-
-        await _ref.read(authControllerProvider).updateCurrentUser({
-          if (updatedName.isNotEmpty) 'name': updatedName,
-          if (payload.containsKey('firstName'))
-            'first_name': payload['firstName'],
-          if (payload.containsKey('middleName'))
-            'middle_name': payload['middleName'],
-          if (payload.containsKey('lastName')) 'last_name': payload['lastName'],
-          if (payload.containsKey('email')) 'email': payload['email'],
-          if (payload.containsKey('mobile')) 'mobile': payload['mobile'],
-          if (payload.containsKey('city')) 'city': payload['city'],
-          if (payload.containsKey('address')) 'address': payload['address'],
-          if (payload.containsKey('experience'))
-            'experience': payload['experience'],
-          if (payload.containsKey('description'))
-            'description': payload['description'],
-          if (payload.containsKey('legalType'))
-            'legal_type': payload['legalType'],
-          if (payload.containsKey('inn')) 'inn': payload['inn'],
-          if (payload.containsKey('companyName'))
-            'company_name': payload['companyName'],
-          if (payload['image'] != null) 'image': payload['image'],
-        });
-      }
-
       final data = response.data is Map
           ? JsonMap.from(response.data as Map)
           : JsonMap();
 
+      final bool emailOtpSent = data['emailOtpSent'] == true;
+      final bool phoneOtpSent = data['phoneOtpSent'] == true;
+      final String? pendingEmail = data['pendingEmail']?.toString().trim();
+      final String? pendingMobile = data['pendingMobile']?.toString().trim();
+      final int cooldownSeconds = data['cooldownSeconds'] is num
+          ? (data['cooldownSeconds'] as num).toInt()
+          : 50;
+
+      final sameSession =
+          mounted && _ref.read(authSessionEpochProvider) == startEpoch;
+      if (sameSession) {
+        _ref.invalidate(workerProfileProvider);
+
+        final currentUser = _ref.read(currentUserProvider);
+        if (currentUser != null &&
+            (expectedUserId.isEmpty ||
+                _extractUserId(currentUser) == expectedUserId)) {
+          final effectiveLast = payload.containsKey('lastName')
+              ? payload['lastName']
+              : (currentUser['last_name'] ?? currentUser['lastName']);
+          final effectiveFirst = payload.containsKey('firstName')
+              ? payload['firstName']
+              : (currentUser['first_name'] ?? currentUser['firstName']);
+          final effectiveMiddle = payload.containsKey('middleName')
+              ? payload['middleName']
+              : (currentUser['middle_name'] ?? currentUser['middleName']);
+
+          final updatedName = [effectiveLast, effectiveFirst, effectiveMiddle]
+              .where((s) => s != null && s.toString().trim().isNotEmpty)
+              .map((s) => s.toString().trim())
+              .join(' ');
+
+          await _ref.read(authControllerProvider).updateCurrentUser({
+            if (updatedName.isNotEmpty) 'name': updatedName,
+            if (payload.containsKey('firstName')) ...{
+              'first_name': payload['firstName'],
+              'firstName': payload['firstName'],
+            },
+            if (payload.containsKey('middleName')) ...{
+              'middle_name': payload['middleName'],
+              'middleName': payload['middleName'],
+            },
+            if (payload.containsKey('lastName')) ...{
+              'last_name': payload['lastName'],
+              'lastName': payload['lastName'],
+            },
+            // Only overwrite local email/mobile immediately if OTP verification is NOT pending
+            if (payload.containsKey('email') && !emailOtpSent)
+              'email': payload['email'],
+            if (payload.containsKey('mobile') && !phoneOtpSent)
+              'mobile': payload['mobile'],
+            if (payload.containsKey('city')) 'city': payload['city'],
+            if (payload.containsKey('address')) 'address': payload['address'],
+            if (payload.containsKey('experience'))
+              'experience': payload['experience'],
+            if (payload.containsKey('description'))
+              'description': payload['description'],
+            if (payload.containsKey('legalType'))
+              'legal_type': payload['legalType'],
+            if (payload.containsKey('inn')) 'inn': payload['inn'],
+            if (payload.containsKey('companyName'))
+              'company_name': payload['companyName'],
+            if (payload['image'] != null) 'image': payload['image'],
+          });
+        }
+      }
+
       return ProfileUpdateResult(
-        message: data['message']?.toString() ?? 'Профиль успешно сохранен',
-        emailOtpSent: data['emailOtpSent'] == true,
-        phoneOtpSent: data['phoneOtpSent'] == true,
+        message: data['message']?.toString() ?? 'Профиль успешно сохранён',
+        emailOtpSent: emailOtpSent,
+        phoneOtpSent: phoneOtpSent,
+        pendingEmail: pendingEmail,
+        pendingMobile: pendingMobile,
+        otpCooldownSeconds: cooldownSeconds,
       );
     } catch (e) {
       if (e is ApiException) rethrow;
@@ -159,39 +208,112 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
   }
 
   /// Verify newly added/updated email or phone with `profile_otp`
-  Future<void> verifyContactOtp({
+  Future<String> verifyContactOtp({
     required String type, // 'EMAIL' or 'MOBILE'
     required String target,
     required String otp,
   }) async {
+    if (_isVerifyingContact) {
+      throw ApiException('Проверка кода уже выполняется');
+    }
+
+    final normalizedType = type.trim().toUpperCase();
+    final cleanTarget = normalizedType == 'EMAIL'
+        ? target.trim().toLowerCase()
+        : target.trim();
+    final startEpoch = _ref.read(authSessionEpochProvider);
+    final expectedUserId = _extractUserId(_ref.read(currentUserProvider));
     final keepAliveLink = _ref.keepAlive();
+    _isVerifyingContact = true;
+
     try {
       final api = _ref.read(apiClientProvider);
-      await api.dio.post(
+      final response = await api.dio.post(
         '/workers/profile/verify-contact',
-        data: {'type': type, 'target': target.trim(), 'otp': otp.trim()},
+        data: {
+          'type': normalizedType,
+          'target': cleanTarget,
+          'otp': otp.trim(),
+        },
       );
 
-      _ref.invalidate(workerProfileProvider);
+      final data = response.data is Map
+          ? JsonMap.from(response.data as Map)
+          : JsonMap();
+      final verifiedAt = data['verifiedAt']?.toString();
+      final savedTarget = data['target']?.toString().trim().isNotEmpty == true
+          ? data['target'].toString().trim()
+          : cleanTarget;
+
+      final sameSession =
+          mounted && _ref.read(authSessionEpochProvider) == startEpoch;
+      if (sameSession) {
+        _ref.invalidate(workerProfileProvider);
+
+        final currentUser = _ref.read(currentUserProvider);
+        if (currentUser != null &&
+            (expectedUserId.isEmpty ||
+                _extractUserId(currentUser) == expectedUserId)) {
+          await _ref
+              .read(authControllerProvider)
+              .updateCurrentUser(
+                normalizedType == 'EMAIL'
+                    ? {
+                        'email': savedTarget,
+                        if (verifiedAt != null) 'email_verified': verifiedAt,
+                      }
+                    : {
+                        'mobile': savedTarget,
+                        if (verifiedAt != null) 'mobile_verified': verifiedAt,
+                      },
+              );
+        }
+      }
+
+      return data['message']?.toString() ??
+          (normalizedType == 'EMAIL'
+              ? 'Email успешно подтверждён'
+              : 'Номер телефона успешно подтверждён');
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     } finally {
+      _isVerifyingContact = false;
       keepAliveLink.close();
     }
   }
 
   /// Resend `profile_otp` with 50-second cooldown
-  Future<void> resendContactOtp({
+  Future<ContactOtpResendResult> resendContactOtp({
     required String type, // 'EMAIL' or 'MOBILE'
     required String target,
   }) async {
+    final normalizedType = type.trim().toUpperCase();
+    final cleanTarget = normalizedType == 'EMAIL'
+        ? target.trim().toLowerCase()
+        : target.trim();
+
     try {
       final api = _ref.read(apiClientProvider);
-      await api.dio.post(
+      final response = await api.dio.post(
         '/workers/profile/resend-contact-otp',
-        data: {'type': type, 'target': target.trim()},
+        data: {'type': normalizedType, 'target': cleanTarget},
+      );
+
+      final data = response.data is Map
+          ? JsonMap.from(response.data as Map)
+          : JsonMap();
+      final cooldown = data['cooldownSeconds'] is num
+          ? (data['cooldownSeconds'] as num).toInt()
+          : 50;
+
+      return ContactOtpResendResult(
+        message:
+            data['message']?.toString() ?? 'Новый код подтверждения отправлен',
+        cooldownSeconds: cooldown,
       );
     } catch (e) {
+      if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
@@ -202,7 +324,8 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
       throw ApiException('Загрузка фото уже выполняется');
     }
 
-    final expectedUserId = _ref.read(currentUserProvider)?['id']?.toString();
+    final startEpoch = _ref.read(authSessionEpochProvider);
+    final expectedUserId = _extractUserId(_ref.read(currentUserProvider));
     final keepAliveLink = _ref.keepAlive();
     state = true;
     _ref.read(isAvatarUploadingProvider.notifier).state = true;
@@ -219,20 +342,21 @@ class ProfileMutationNotifier extends StateNotifier<bool> {
       );
 
       final api = _ref.read(apiClientProvider);
-      await api.dio.patch(
-        '/workers/profile',
-        data: {'image': publicUrl, 'avatarUrl': publicUrl},
-      );
+      await api.dio.patch('/workers/profile', data: {'image': publicUrl});
 
-      _ref.invalidate(workerProfileProvider);
+      final sameSession =
+          mounted && _ref.read(authSessionEpochProvider) == startEpoch;
+      if (sameSession) {
+        _ref.invalidate(workerProfileProvider);
 
-      final currentUser = _ref.read(currentUserProvider);
-      if (currentUser != null &&
-          (expectedUserId == null ||
-              currentUser['id']?.toString() == expectedUserId)) {
-        await _ref.read(authControllerProvider).updateCurrentUser({
-          'image': publicUrl,
-        });
+        final currentUser = _ref.read(currentUserProvider);
+        if (currentUser != null &&
+            (expectedUserId.isEmpty ||
+                _extractUserId(currentUser) == expectedUserId)) {
+          await _ref.read(authControllerProvider).updateCurrentUser({
+            'image': publicUrl,
+          });
+        }
       }
 
       return publicUrl;

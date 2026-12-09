@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -48,7 +49,13 @@ class JobDetailScreen extends ConsumerStatefulWidget {
 }
 
 class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
+  static const Color _inkPrimary = Color(0xFF0F172A);
+  static const Color _inkSecondary = Color(0xFF64748B);
+  static const Color _surfaceCanvas = Color(0xFFF8FAFC);
+  static const Color _borderSubtle = Color(0xFFE2E8F0);
+
   bool _isOpeningChat = false;
+  bool _isDialogOpen = false;
 
   String _extractWorkerId(Map<String, dynamic>? user) {
     if (user == null) return '';
@@ -66,18 +73,25 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 
   Future<void> _refreshJobAndWallet(String workerId) async {
-    ref.invalidate(jobDetailProvider(widget.jobId));
     ref.invalidate(jobReviewStatusProvider(widget.jobId));
     ref.invalidate(jobStatsProvider);
     ref.invalidate(jobsByStatusProvider);
+
+    final tasks = <Future<void>>[
+      ref
+          .refresh(jobDetailProvider(widget.jobId).future)
+          .then((_) {})
+          .catchError((_) {}),
+    ];
     if (workerId.isNotEmpty) {
-      ref.invalidate(workerWalletLedgerProvider(workerId));
+      tasks.add(
+        ref
+            .refresh(workerWalletLedgerProvider(workerId).future)
+            .then((_) {})
+            .catchError((_) {}),
+      );
     }
-    try {
-      await ref.read(jobDetailProvider(widget.jobId).future);
-    } catch (_) {
-      // Error UI is rendered by AsyncValue.when
-    }
+    await Future.wait(tasks);
   }
 
   String _formatDateTime(DateTime? dt) {
@@ -85,8 +99,16 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     return DateFormat('dd.MM.yyyy HH:mm').format(dt.toLocal());
   }
 
+  String _formatAddress(JobModel job) {
+    final parts = [
+      job.city.trim(),
+      job.pickupAddress.trim(),
+    ].where((s) => s.isNotEmpty).toList();
+    return parts.isEmpty ? 'Адрес не указан' : parts.join(', ');
+  }
+
   String _localizedJobStatus(String status) {
-    switch (status.toUpperCase()) {
+    switch (status.trim().toUpperCase()) {
       case 'PENDING':
         return 'Поиск мастера';
       case 'ACCEPTED':
@@ -98,7 +120,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       case 'DISPUTED':
         return 'Спор';
       case 'CANCELLED':
-        return 'Отменен';
+        return 'Отменён';
       case 'REFUSED':
         return 'Отказ';
       default:
@@ -107,7 +129,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 
   String _localizedPaymentStatus(String paymentStatus) {
-    switch (paymentStatus.toUpperCase()) {
+    switch (paymentStatus.trim().toUpperCase()) {
       case 'PAID':
       case 'CAPTURED':
       case 'AUTHORIZED':
@@ -120,13 +142,20 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         return 'Спор по оплате';
       case 'FAILED':
       case 'CANCELED':
+      case 'CANCELLED':
         return 'Ошибка оплаты';
       default:
         return 'Ожидает оплаты';
     }
   }
 
-  bool _isCashBlockedError(String message) {
+  bool _isCashBlockedError(String message, {String? code}) {
+    final upperCode = (code ?? '').trim().toUpperCase();
+    if (upperCode.contains('CASH_BLOCK') ||
+        upperCode.contains('DEBT_LIMIT') ||
+        upperCode.contains('WALLET_DEBT')) {
+      return true;
+    }
     final lower = message.toLowerCase();
     return lower.contains('cash_blocked') ||
         lower.contains('debt_limit') ||
@@ -142,6 +171,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     showDialog<void>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: const Row(
           children: [
             Icon(
@@ -168,17 +198,28 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             child: const Text('Закрыть'),
           ),
           FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFF0F172A),
-            ),
+            style: FilledButton.styleFrom(backgroundColor: _inkPrimary),
             onPressed: () {
               Navigator.pop(dialogCtx);
               context.push(AppRoutes.workerWallet);
             },
             icon: const Icon(LucideIcons.wallet, size: 16),
-            label: const Text('Открыть кошелек'),
+            label: const Text('Открыть кошелёк'),
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _copyAddress(String address) async {
+    if (address.trim().isEmpty || address == 'Адрес не указан') return;
+    await Clipboard.setData(ClipboardData(text: address));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Адрес скопирован'),
+        behavior: SnackBarBehavior.floating,
+        duration: Duration(seconds: 2),
       ),
     );
   }
@@ -194,7 +235,8 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Данные клиента недоступны для начала диалога'),
-          backgroundColor: Colors.red,
+          backgroundColor: Color(0xFFDC2626),
+          behavior: SnackBarBehavior.floating,
         ),
       );
       return;
@@ -233,15 +275,22 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     } on ApiException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.message), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text(e.message),
+            backgroundColor: const Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
+          ),
         );
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Не удалось открыть чат с клиентом: $e'),
-            backgroundColor: Colors.red,
+          const SnackBar(
+            content: Text(
+              'Не удалось открыть чат с клиентом. Попробуйте позже.',
+            ),
+            backgroundColor: Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -260,17 +309,33 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
 
     final phone = job.customerMobile;
     if (phone == null || phone.trim().isEmpty) return;
+
     final cleanPhone = phone.replaceAll(RegExp(r'[^\d+]'), '');
+    if (cleanPhone.isEmpty) return;
+
     final uri = Uri(scheme: 'tel', path: cleanPhone);
 
     try {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
+      final launched = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Не удалось открыть телефонный набор'),
+            backgroundColor: Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Не удалось открыть телефонный набор'),
-            backgroundColor: Colors.red,
+            backgroundColor: Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -289,6 +354,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           appBar: AppBar(
             backgroundColor: Colors.black,
             foregroundColor: Colors.white,
+            systemOverlayStyle: SystemUiOverlayStyle.light,
             title: Text(
               title,
               maxLines: 1,
@@ -303,6 +369,12 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
               child: Image.network(
                 imageUrl,
                 fit: BoxFit.contain,
+                loadingBuilder: (context, child, progress) {
+                  if (progress == null) return child;
+                  return const Center(
+                    child: CircularProgressIndicator(color: Colors.white),
+                  );
+                },
                 errorBuilder: (_, __, ___) => const Icon(
                   LucideIcons.image_off,
                   color: Colors.white54,
@@ -320,16 +392,26 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   // 1. ACCEPT JOB MODAL
   // ==========================================================
   Future<void> _showAcceptModal(JobModel job) async {
-    final result = await showModalBottomSheet<_AcceptFormResult>(
-      context: context,
-      useRootNavigator: true,
-      isScrollControlled: true,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (_) => _AcceptJobSheet(initialBudget: job.budget),
-    );
+    if (_isDialogOpen || ref.read(jobActionControllerProvider).isLoading) {
+      return;
+    }
+    _isDialogOpen = true;
+
+    _AcceptFormResult? result;
+    try {
+      result = await showModalBottomSheet<_AcceptFormResult>(
+        context: context,
+        useRootNavigator: true,
+        isScrollControlled: true,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        builder: (_) => _AcceptJobSheet(initialBudget: job.budget),
+      );
+    } finally {
+      _isDialogOpen = false;
+    }
 
     if (result != null && mounted) {
       final success = await ref
@@ -347,16 +429,26 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   // 2. COMPLETE JOB MODAL
   // ==========================================================
   Future<void> _showCompleteModal(String workerId) async {
-    final result = await showModalBottomSheet<_CompleteFormResult>(
-      context: context,
-      useRootNavigator: true,
-      isScrollControlled: true,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (_) => const _CompleteJobSheet(),
-    );
+    if (_isDialogOpen || ref.read(jobActionControllerProvider).isLoading) {
+      return;
+    }
+    _isDialogOpen = true;
+
+    _CompleteFormResult? result;
+    try {
+      result = await showModalBottomSheet<_CompleteFormResult>(
+        context: context,
+        useRootNavigator: true,
+        isScrollControlled: true,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        builder: (_) => const _CompleteJobSheet(),
+      );
+    } finally {
+      _isDialogOpen = false;
+    }
 
     if (result != null && mounted) {
       final success = await ref
@@ -368,7 +460,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           );
       _handleActionResult(
         success,
-        'Заказ успешно завершен',
+        'Заказ успешно завершён',
         workerIdToRefreshWallet: workerId,
       );
     }
@@ -378,28 +470,44 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   // 3. REJECT & DISPUTE HANDLERS
   // ==========================================================
   Future<void> _confirmReject() async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Отказаться от заказа?'),
-        content: const Text(
-          'Заказ будет снят с вашего профиля и передан другому исполнителю.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Отмена'),
+    if (_isDialogOpen || ref.read(jobActionControllerProvider).isLoading) {
+      return;
+    }
+    _isDialogOpen = true;
+
+    bool? confirm;
+    try {
+      confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
           ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Отказаться',
-              style: TextStyle(color: Colors.red),
+          title: const Text('Отказаться от заказа?'),
+          content: const Text(
+            'Заказ будет снят с вашего профиля и передан другому исполнителю.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Отмена'),
             ),
-          ),
-        ],
-      ),
-    );
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text(
+                'Отказаться',
+                style: TextStyle(
+                  color: Color(0xFFDC2626),
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _isDialogOpen = false;
+    }
 
     if (confirm == true && mounted) {
       final success = await ref
@@ -407,7 +515,10 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           .rejectJob(widget.jobId);
       if (success && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Вы отказались от заказа')),
+          const SnackBar(
+            content: Text('Вы отказались от заказа'),
+            behavior: SnackBarBehavior.floating,
+          ),
         );
         _handleBack();
       } else {
@@ -417,28 +528,44 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 
   Future<void> _confirmDispute() async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Открыть спор?'),
-        content: const Text(
-          'Заказ перейдет в статус спора, и администратор свяжется с вами и клиентом для решения вопроса.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Отмена'),
+    if (_isDialogOpen || ref.read(jobActionControllerProvider).isLoading) {
+      return;
+    }
+    _isDialogOpen = true;
+
+    bool? confirm;
+    try {
+      confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
           ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Открыть спор',
-              style: TextStyle(color: Colors.orange),
+          title: const Text('Открыть спор?'),
+          content: const Text(
+            'Заказ перейдёт в статус спора, и администратор свяжется с вами и клиентом для решения вопроса.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Отмена'),
             ),
-          ),
-        ],
-      ),
-    );
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text(
+                'Открыть спор',
+                style: TextStyle(
+                  color: Color(0xFFD97706),
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _isDialogOpen = false;
+    }
 
     if (confirm == true && mounted) {
       final success = await ref
@@ -457,7 +584,11 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     if (success) {
       ref.invalidate(jobReviewStatusProvider(widget.jobId));
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(successMsg), backgroundColor: Colors.green),
+        SnackBar(
+          content: Text(successMsg),
+          backgroundColor: const Color(0xFF16A34A),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
       if (workerIdToRefreshWallet != null &&
           workerIdToRefreshWallet.isNotEmpty) {
@@ -465,15 +596,20 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       }
     } else {
       final err = ref.read(jobActionControllerProvider).error;
-      final msg = err != null
-          ? ApiException.fromDioException(err).message
-          : 'Ошибка выполнения действия';
+      final apiErr = err is ApiException
+          ? err
+          : (err != null ? ApiException.fromDioException(err) : null);
+      final msg = apiErr?.message ?? 'Ошибка выполнения действия';
 
-      if (_isCashBlockedError(msg)) {
+      if (_isCashBlockedError(msg, code: apiErr?.code)) {
         _showCashBlockedDialog(msg);
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(msg), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text(msg),
+            backgroundColor: const Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
+          ),
         );
       }
     }
@@ -490,7 +626,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.grey.shade200),
+        border: Border.all(color: _borderSubtle),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -500,7 +636,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             style: TextStyle(
               fontSize: 15,
               fontWeight: FontWeight.bold,
-              color: Color(0xFF0F172A),
+              color: _inkPrimary,
             ),
           ),
           const SizedBox(height: 12),
@@ -548,7 +684,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 13.5, color: Color(0xFF64748B)),
+            style: const TextStyle(fontSize: 13.5, color: _inkSecondary),
           ),
         ),
         const SizedBox(width: 8),
@@ -557,7 +693,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           style: const TextStyle(
             fontSize: 13.5,
             fontWeight: FontWeight.w600,
-            color: Color(0xFF0F172A),
+            color: _inkPrimary,
           ),
         ),
       ],
@@ -589,7 +725,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.grey.shade200),
+        border: Border.all(color: _borderSubtle),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -604,7 +740,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                     : null,
                 onBackgroundImageError: hasAvatar ? (_, __) {} : null,
                 child: !hasAvatar
-                    ? const Icon(LucideIcons.user, color: Color(0xFF0F172A))
+                    ? const Icon(LucideIcons.user, color: _inkPrimary)
                     : null,
               ),
               const SizedBox(width: 12),
@@ -616,7 +752,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                       'Заказчик',
                       style: TextStyle(
                         fontSize: 12,
-                        color: Colors.grey,
+                        color: _inkSecondary,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
@@ -628,17 +764,17 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                       style: const TextStyle(
                         fontWeight: FontWeight.bold,
                         fontSize: 16,
-                        color: Color(0xFF0F172A),
+                        color: _inkPrimary,
                       ),
                     ),
                     if (isPaid) ...[
                       const SizedBox(height: 2),
-                      Text(
+                      const Text(
                         'Контакты скрыты после оплаты заказа',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: Colors.grey.shade500,
+                          color: Color(0xFF94A3B8),
                           fontSize: 12,
                         ),
                       ),
@@ -649,8 +785,8 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                         job.customerMobile!,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: Colors.grey.shade600,
+                        style: const TextStyle(
+                          color: _inkSecondary,
                           fontSize: 13.5,
                         ),
                       ),
@@ -733,6 +869,62 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     );
   }
 
+  Widget _buildPhotoStrip({
+    required String title,
+    required List<String> urls,
+    required String previewPrefix,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 20),
+        Text(
+          title,
+          style: const TextStyle(
+            fontWeight: FontWeight.bold,
+            fontSize: 16,
+            color: _inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: 100,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: urls.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 10),
+            itemBuilder: (context, idx) {
+              final url = urls[idx];
+              return GestureDetector(
+                onTap: () =>
+                    _openPhotoViewer(url, '$previewPrefix (${idx + 1})'),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.network(
+                    url,
+                    width: 100,
+                    height: 100,
+                    cacheWidth: 240,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      width: 100,
+                      height: 100,
+                      color: const Color(0xFFE2E8F0),
+                      child: const Icon(
+                        LucideIcons.image_off,
+                        color: Color(0xFF94A3B8),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
   // ==========================================================
   // UI BUILD
   // ==========================================================
@@ -743,13 +935,26 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     final currentUser = ref.watch(currentUserProvider);
     final workerId = _extractWorkerId(currentUser);
     final isSubmitting = actionState.isLoading;
+    final isBusyRefreshing = jobAsync.isRefreshing || jobAsync.isLoading;
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF8FAFC),
+      backgroundColor: _surfaceCanvas,
       appBar: AppBar(
+        centerTitle: false,
+        titleSpacing: 4,
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        systemOverlayStyle: SystemUiOverlayStyle.dark,
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1, color: _borderSubtle),
+        ),
         leading: IconButton(
-          icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
+          tooltip: 'Назад',
+          icon: const Icon(LucideIcons.arrow_left, color: _inkPrimary),
           onPressed: _handleBack,
         ),
         title: const Text(
@@ -757,43 +962,69 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            fontWeight: FontWeight.bold,
+            fontWeight: FontWeight.w800,
             fontSize: 18,
-            color: Color(0xFF0F172A),
+            letterSpacing: -0.2,
+            color: _inkPrimary,
           ),
         ),
-        backgroundColor: Colors.white,
-        surfaceTintColor: Colors.white,
-        elevation: 0,
         actions: [
           IconButton(
             tooltip: 'Обновить',
-            icon: const Icon(
-              LucideIcons.refresh_cw,
-              size: 18,
-              color: Color(0xFF0F172A),
-            ),
-            onPressed: () => _refreshJobAndWallet(workerId),
+            onPressed: (isBusyRefreshing || isSubmitting)
+                ? null
+                : () => _refreshJobAndWallet(workerId),
+            icon: isBusyRefreshing
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: _inkPrimary,
+                    ),
+                  )
+                : const Icon(
+                    LucideIcons.refresh_cw,
+                    size: 18,
+                    color: _inkPrimary,
+                  ),
           ),
+          const SizedBox(width: 6),
         ],
       ),
-      body: jobAsync.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (err, _) => GlobalErrorWidget(
-          message: ApiException.fromDioException(err).message,
-          onRetry: () => _refreshJobAndWallet(workerId),
-        ),
-        data: (job) {
-          final paymentSettled = job.isPaid;
-          final isCashCompletedOrDisputed =
-              (job.status == 'COMPLETED' || job.status == 'DISPUTED') &&
-              job.isCashJob &&
-              workerId.isNotEmpty;
+      body: RefreshIndicator(
+        color: _inkPrimary,
+        onRefresh: () => _refreshJobAndWallet(workerId),
+        child: jobAsync.when(
+          loading: () => const Center(
+            child: CircularProgressIndicator(color: _inkPrimary),
+          ),
+          error: (err, _) {
+            final message = err is ApiException
+                ? err.message
+                : ApiException.fromDioException(err).message;
+            return LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: GlobalErrorWidget(
+                    message: message,
+                    onRetry: () => _refreshJobAndWallet(workerId),
+                  ),
+                ),
+              ),
+            );
+          },
+          data: (job) {
+            final paymentSettled = job.isPaid;
+            final addressText = _formatAddress(job);
+            final isCashCompletedOrDisputed =
+                (job.status == 'COMPLETED' || job.status == 'DISPUTED') &&
+                job.isCashJob &&
+                workerId.isNotEmpty;
 
-          return RefreshIndicator(
-            color: const Color(0xFF0F172A),
-            onRefresh: () => _refreshJobAndWallet(workerId),
-            child: ListView(
+            return ListView(
               physics: const AlwaysScrollableScrollPhysics(),
               padding: EdgeInsets.fromLTRB(20, 20, 20, bottomInset + 28),
               children: [
@@ -827,7 +1058,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                   decoration: BoxDecoration(
                     color: Colors.white,
                     borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: Colors.grey.shade200),
+                    border: Border.all(color: _borderSubtle),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -878,17 +1109,17 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                         style: const TextStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.bold,
-                          color: Color(0xFF0F172A),
+                          color: _inkPrimary,
                         ),
                       ),
                       const SizedBox(height: 12),
-                      const Divider(),
+                      const Divider(color: Color(0xFFF1F5F9)),
                       const SizedBox(height: 12),
                       const Text(
                         'Описание заказа:',
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
-                          color: Colors.grey,
+                          color: _inkSecondary,
                         ),
                       ),
                       const SizedBox(height: 6),
@@ -896,28 +1127,50 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                         job.description.isNotEmpty
                             ? job.description
                             : 'Описание отсутствует',
-                        style: const TextStyle(fontSize: 15, height: 1.4),
+                        style: const TextStyle(
+                          fontSize: 15,
+                          height: 1.4,
+                          color: _inkPrimary,
+                        ),
                       ),
                       const SizedBox(height: 16),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Padding(
-                            padding: EdgeInsets.only(top: 2),
-                            child: Icon(
-                              LucideIcons.map_pin,
-                              size: 18,
-                              color: Colors.blue,
-                            ),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => _copyAddress(addressText),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Padding(
+                                padding: EdgeInsets.only(top: 2),
+                                child: Icon(
+                                  LucideIcons.map_pin,
+                                  size: 18,
+                                  color: Color(0xFF2563EB),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  addressText,
+                                  style: const TextStyle(
+                                    fontSize: 15,
+                                    color: _inkPrimary,
+                                  ),
+                                ),
+                              ),
+                              if (addressText != 'Адрес не указан') ...[
+                                const SizedBox(width: 6),
+                                const Icon(
+                                  LucideIcons.copy,
+                                  size: 15,
+                                  color: Color(0xFF94A3B8),
+                                ),
+                              ],
+                            ],
                           ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              '${job.city.isNotEmpty ? '${job.city}, ' : ''}${job.pickupAddress}',
-                              style: const TextStyle(fontSize: 15),
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                       const SizedBox(height: 10),
                       Row(
@@ -940,6 +1193,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                               style: const TextStyle(
                                 fontSize: 14,
                                 fontWeight: FontWeight.w600,
+                                color: _inkPrimary,
                               ),
                             ),
                           ),
@@ -952,13 +1206,16 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                             const Icon(
                               LucideIcons.clock,
                               size: 18,
-                              color: Colors.orange,
+                              color: Color(0xFFF59E0B),
                             ),
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
                                 'Сроки: ${job.timingLabel}',
-                                style: const TextStyle(fontSize: 14),
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  color: _inkPrimary,
+                                ),
                               ),
                             ),
                           ],
@@ -970,9 +1227,9 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                         Container(
                           padding: const EdgeInsets.all(12),
                           decoration: BoxDecoration(
-                            color: Colors.grey.shade50,
+                            color: _surfaceCanvas,
                             borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: Colors.grey.shade200),
+                            border: Border.all(color: _borderSubtle),
                           ),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -980,15 +1237,15 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                               const Icon(
                                 LucideIcons.message_square,
                                 size: 16,
-                                color: Colors.blueGrey,
+                                color: _inkSecondary,
                               ),
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
                                   'Ваш комментарий: ${job.workerComment}',
-                                  style: TextStyle(
+                                  style: const TextStyle(
                                     fontSize: 13.5,
-                                    color: Colors.grey.shade800,
+                                    color: Color(0xFF334155),
                                   ),
                                 ),
                               ),
@@ -1005,92 +1262,20 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                 _buildTimestampsCard(job),
 
                 // 4. CUSTOMER PHOTOS
-                if (job.photos.isNotEmpty) ...[
-                  const SizedBox(height: 20),
-                  const Text(
-                    'Фотографии от клиента',
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                if (job.photos.isNotEmpty)
+                  _buildPhotoStrip(
+                    title: 'Фотографии от клиента',
+                    urls: job.photos,
+                    previewPrefix: 'Фото заказа',
                   ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    height: 100,
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: job.photos.length,
-                      separatorBuilder: (_, __) => const SizedBox(width: 10),
-                      itemBuilder: (context, idx) {
-                        final url = job.photos[idx];
-                        return GestureDetector(
-                          onTap: () =>
-                              _openPhotoViewer(url, 'Фото заказа (${idx + 1})'),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(12),
-                            child: Image.network(
-                              url,
-                              width: 100,
-                              height: 100,
-                              cacheWidth: 240,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => Container(
-                                width: 100,
-                                height: 100,
-                                color: Colors.grey.shade200,
-                                child: const Icon(
-                                  LucideIcons.image_off,
-                                  color: Colors.grey,
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ],
 
                 // 5. COMPLETION REPORT PHOTOS
-                if (job.completionPhotos.isNotEmpty) ...[
-                  const SizedBox(height: 20),
-                  const Text(
-                    'Фотоотчет о выполнении',
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                if (job.completionPhotos.isNotEmpty)
+                  _buildPhotoStrip(
+                    title: 'Фотоотчёт о выполнении',
+                    urls: job.completionPhotos,
+                    previewPrefix: 'Фотоотчёт',
                   ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    height: 100,
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: job.completionPhotos.length,
-                      separatorBuilder: (_, __) => const SizedBox(width: 10),
-                      itemBuilder: (context, idx) {
-                        final url = job.completionPhotos[idx];
-                        return GestureDetector(
-                          onTap: () =>
-                              _openPhotoViewer(url, 'Фотоотчет (${idx + 1})'),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(12),
-                            child: Image.network(
-                              url,
-                              width: 100,
-                              height: 100,
-                              cacheWidth: 240,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => Container(
-                                width: 100,
-                                height: 100,
-                                color: Colors.grey.shade200,
-                                child: const Icon(
-                                  LucideIcons.image_off,
-                                  color: Colors.grey,
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ],
 
                 const SizedBox(height: 20),
 
@@ -1101,7 +1286,38 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
 
                 // 7. STATUS-AWARE JOB ACTION BUTTONS
                 if (isSubmitting)
-                  const Center(child: CircularProgressIndicator())
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 14,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: _borderSubtle),
+                    ),
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: _inkPrimary,
+                          ),
+                        ),
+                        SizedBox(width: 12),
+                        Text(
+                          'Сохраняем изменения...',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: _inkPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
                 else ...[
                   if (job.status == 'ACCEPTED')
                     Row(
@@ -1110,15 +1326,23 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                           child: OutlinedButton(
                             onPressed: _confirmReject,
                             style: OutlinedButton.styleFrom(
-                              foregroundColor: Colors.red,
+                              foregroundColor: const Color(0xFFDC2626),
+                              side: const BorderSide(color: Color(0xFFFCA5A5)),
                               padding: const EdgeInsets.symmetric(
                                 vertical: 16,
                                 horizontal: 10,
                               ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
                             ),
                             child: const FittedBox(
                               fit: BoxFit.scaleDown,
-                              child: Text('Отказаться', maxLines: 1),
+                              child: Text(
+                                'Отказаться',
+                                maxLines: 1,
+                                style: TextStyle(fontWeight: FontWeight.w700),
+                              ),
                             ),
                           ),
                         ),
@@ -1127,16 +1351,24 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                           child: ElevatedButton(
                             onPressed: () => _showAcceptModal(job),
                             style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.green.shade600,
+                              backgroundColor: const Color(0xFF16A34A),
                               foregroundColor: Colors.white,
+                              elevation: 0,
                               padding: const EdgeInsets.symmetric(
                                 vertical: 16,
                                 horizontal: 10,
                               ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
                             ),
                             child: const FittedBox(
                               fit: BoxFit.scaleDown,
-                              child: Text('Принять в работу', maxLines: 1),
+                              child: Text(
+                                'Принять в работу',
+                                maxLines: 1,
+                                style: TextStyle(fontWeight: FontWeight.w700),
+                              ),
                             ),
                           ),
                         ),
@@ -1147,24 +1379,36 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                       onPressed: () => _showCompleteModal(workerId),
                       icon: const Icon(LucideIcons.circle_check),
                       label: const Text(
-                        'Завершить задание (Фотоотчет)',
+                        'Завершить задание (Фотоотчёт)',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontWeight: FontWeight.w700),
                       ),
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.blue.shade600,
+                        backgroundColor: const Color(0xFF2563EB),
                         foregroundColor: Colors.white,
+                        elevation: 0,
                         padding: const EdgeInsets.symmetric(vertical: 16),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
                       ),
                     ),
                     const SizedBox(height: 12),
                     OutlinedButton.icon(
                       onPressed: _confirmDispute,
                       icon: const Icon(LucideIcons.shield_alert, size: 18),
-                      label: const Text('Открыть спор'),
+                      label: const Text(
+                        'Открыть спор',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
                       style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.orange.shade800,
+                        foregroundColor: const Color(0xFFD97706),
+                        side: const BorderSide(color: Color(0xFFFCD34D)),
                         padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
                       ),
                     ),
                   ],
@@ -1174,17 +1418,24 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                     OutlinedButton.icon(
                       onPressed: _confirmDispute,
                       icon: const Icon(LucideIcons.shield_alert, size: 18),
-                      label: const Text('Открыть спор по оплате'),
+                      label: const Text(
+                        'Открыть спор по оплате',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
                       style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.orange.shade800,
+                        foregroundColor: const Color(0xFFD97706),
+                        side: const BorderSide(color: Color(0xFFFCD34D)),
                         padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
                       ),
                     ),
                 ],
               ],
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }
@@ -1200,6 +1451,8 @@ class _AcceptJobSheet extends StatefulWidget {
 }
 
 class _AcceptJobSheetState extends State<_AcceptJobSheet> {
+  static const double _maxAllowedBudget = 10000000;
+
   late final TextEditingController _budgetCtrl;
   final _commentCtrl = TextEditingController();
   final _formKey = GlobalKey<FormState>();
@@ -1226,6 +1479,18 @@ class _AcceptJobSheetState extends State<_AcceptJobSheet> {
     return double.tryParse(normalized);
   }
 
+  void _submit() {
+    FocusScope.of(context).unfocus();
+    if (!_formKey.currentState!.validate()) return;
+    final parsed = _parseBudget(_budgetCtrl.text) ?? widget.initialBudget;
+    Navigator.of(context, rootNavigator: true).pop(
+      _AcceptFormResult(
+        agreedBudget: parsed,
+        commentary: _commentCtrl.text.trim(),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return SafeArea(
@@ -1234,7 +1499,7 @@ class _AcceptJobSheetState extends State<_AcceptJobSheet> {
         padding: EdgeInsets.only(
           left: 24,
           right: 24,
-          top: 24,
+          top: 20,
           bottom: MediaQuery.viewInsetsOf(context).bottom + 24,
         ),
         child: Form(
@@ -1243,9 +1508,24 @@ class _AcceptJobSheetState extends State<_AcceptJobSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 16),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE2E8F0),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
               const Text(
                 'Принять заказ в работу',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF0F172A),
+                ),
               ),
               const SizedBox(height: 16),
               TextFormField(
@@ -1253,6 +1533,11 @@ class _AcceptJobSheetState extends State<_AcceptJobSheet> {
                 keyboardType: const TextInputType.numberWithOptions(
                   decimal: true,
                 ),
+                textInputAction: TextInputAction.next,
+                inputFormatters: [
+                  FilteringTextInputFormatter.allow(RegExp(r'[\d.,\s]')),
+                  LengthLimitingTextInputFormatter(12),
+                ],
                 decoration: const InputDecoration(
                   labelText: 'Согласованная стоимость (₽) *',
                   prefixIcon: Icon(LucideIcons.wallet),
@@ -1262,6 +1547,9 @@ class _AcceptJobSheetState extends State<_AcceptJobSheet> {
                   if (parsed == null || parsed <= 0) {
                     return 'Укажите корректную сумму';
                   }
+                  if (parsed > _maxAllowedBudget) {
+                    return 'Сумма превышает допустимый предел';
+                  }
                   return null;
                 },
               ),
@@ -1269,10 +1557,14 @@ class _AcceptJobSheetState extends State<_AcceptJobSheet> {
               TextFormField(
                 controller: _commentCtrl,
                 maxLines: 2,
+                maxLength: 500,
+                textInputAction: TextInputAction.done,
+                onFieldSubmitted: (_) => _submit(),
                 decoration: const InputDecoration(
                   labelText: 'Комментарий к заказу *',
                   hintText: 'Например: Выезжаю, буду через 40 минут',
                   prefixIcon: Icon(LucideIcons.message_square),
+                  counterText: '',
                 ),
                 validator: (v) => v == null || v.trim().isEmpty
                     ? 'Добавьте краткий комментарий'
@@ -1280,24 +1572,22 @@ class _AcceptJobSheetState extends State<_AcceptJobSheet> {
               ),
               const SizedBox(height: 24),
               ElevatedButton(
-                onPressed: () {
-                  if (_formKey.currentState!.validate()) {
-                    final parsed =
-                        _parseBudget(_budgetCtrl.text) ?? widget.initialBudget;
-                    Navigator.of(context, rootNavigator: true).pop(
-                      _AcceptFormResult(
-                        agreedBudget: parsed,
-                        commentary: _commentCtrl.text.trim(),
-                      ),
-                    );
-                  }
-                },
+                onPressed: _submit,
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.green.shade600,
+                  backgroundColor: const Color(0xFF16A34A),
                   foregroundColor: Colors.white,
+                  elevation: 0,
                   padding: const EdgeInsets.symmetric(vertical: 16),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
                 ),
-                child: const Text('Подтвердить и начать работу'),
+                child: const Text(
+                  'Подтвердить и начать работу',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
               ),
             ],
           ),
@@ -1315,9 +1605,12 @@ class _CompleteJobSheet extends StatefulWidget {
 }
 
 class _CompleteJobSheetState extends State<_CompleteJobSheet> {
+  static const int _maxPhotos = 6;
+
   final ImagePicker _picker = ImagePicker();
   final _commentCtrl = TextEditingController();
   final List<File> _selectedPhotos = [];
+  bool _isPicking = false;
   String? _pickerError;
 
   @override
@@ -1327,44 +1620,96 @@ class _CompleteJobSheetState extends State<_CompleteJobSheet> {
   }
 
   Future<void> _pickPhoto(ImageSource source) async {
+    if (_isPicking) return;
+    if (_selectedPhotos.length >= _maxPhotos) {
+      setState(
+        () => _pickerError = 'Можно прикрепить не более $_maxPhotos фото',
+      );
+      return;
+    }
+
+    setState(() {
+      _isPicking = true;
+      _pickerError = null;
+    });
+
     try {
-      setState(() => _pickerError = null);
-      final xFile = await _picker.pickImage(source: source, imageQuality: 75);
+      final xFile = await _picker.pickImage(
+        source: source,
+        maxWidth: 1920,
+        maxHeight: 1920,
+        imageQuality: 80,
+      );
       if (xFile != null && mounted) {
         setState(() => _selectedPhotos.add(File(xFile.path)));
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         setState(
           () => _pickerError = 'Не удалось выбрать фото. Проверьте разрешения.',
         );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isPicking = false);
       }
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final bool canAddMore = _selectedPhotos.length < _maxPhotos && !_isPicking;
+
     return SafeArea(
       top: false,
       child: SingleChildScrollView(
         padding: EdgeInsets.only(
           left: 24,
           right: 24,
-          top: 24,
+          top: 20,
           bottom: MediaQuery.viewInsetsOf(context).bottom + 24,
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text(
-              'Завершение заказа',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 16),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE2E8F0),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
             ),
-            const SizedBox(height: 8),
-            Text(
-              'Прикрепите фото выполненной работы и комментарий.',
-              style: TextStyle(color: Colors.grey.shade600, fontSize: 13),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Завершение заказа',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                ),
+                Text(
+                  '${_selectedPhotos.length}/$_maxPhotos фото',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF64748B),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Прикрепите фото выполненной работы и при необходимости добавьте комментарий.',
+              style: TextStyle(color: Color(0xFF64748B), fontSize: 13),
             ),
             const SizedBox(height: 16),
             Wrap(
@@ -1388,9 +1733,12 @@ class _CompleteJobSheetState extends State<_CompleteJobSheet> {
                         right: 2,
                         top: 2,
                         child: GestureDetector(
-                          onTap: () => setState(
-                            () => _selectedPhotos.removeAt(entry.key),
-                          ),
+                          onTap: _isPicking
+                              ? null
+                              : () => setState(() {
+                                  _selectedPhotos.removeAt(entry.key);
+                                  _pickerError = null;
+                                }),
                           child: Container(
                             decoration: const BoxDecoration(
                               color: Colors.black54,
@@ -1409,12 +1757,16 @@ class _CompleteJobSheetState extends State<_CompleteJobSheet> {
                   );
                 }),
                 OutlinedButton.icon(
-                  onPressed: () => _pickPhoto(ImageSource.camera),
+                  onPressed: canAddMore
+                      ? () => _pickPhoto(ImageSource.camera)
+                      : null,
                   icon: const Icon(Icons.camera_alt_outlined, size: 18),
                   label: const Text('Камера'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: () => _pickPhoto(ImageSource.gallery),
+                  onPressed: canAddMore
+                      ? () => _pickPhoto(ImageSource.gallery)
+                      : null,
                   icon: const Icon(Icons.photo_library_outlined, size: 18),
                   label: const Text('Галерея'),
                 ),
@@ -1424,20 +1776,26 @@ class _CompleteJobSheetState extends State<_CompleteJobSheet> {
               const SizedBox(height: 10),
               Text(
                 _pickerError!,
-                style: const TextStyle(color: Colors.red, fontSize: 12.5),
+                style: const TextStyle(
+                  color: Color(0xFFDC2626),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ],
             const SizedBox(height: 16),
             TextField(
               controller: _commentCtrl,
               maxLines: 2,
+              maxLength: 500,
               decoration: const InputDecoration(
                 labelText: 'Комментарий (необязательно)',
+                counterText: '',
               ),
             ),
             const SizedBox(height: 20),
             ElevatedButton(
-              onPressed: _selectedPhotos.isEmpty
+              onPressed: (_selectedPhotos.isEmpty || _isPicking)
                   ? null
                   : () => Navigator.of(context, rootNavigator: true).pop(
                       _CompleteFormResult(
@@ -1446,11 +1804,20 @@ class _CompleteJobSheetState extends State<_CompleteJobSheet> {
                       ),
                     ),
               style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.blue.shade600,
+                backgroundColor: const Color(0xFF2563EB),
                 foregroundColor: Colors.white,
+                elevation: 0,
                 padding: const EdgeInsets.symmetric(vertical: 16),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
               ),
-              child: const Text('Отправить фотоотчет и завершить'),
+              child: const Text(
+                'Отправить фотоотчёт и завершить',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
           ],
         ),

@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
-import '../../../core/network/uploader_service.dart' hide JsonMap;
+import '../../../core/network/uploader_service.dart';
 import 'job_model.dart';
 
 final jobRepositoryProvider = Provider<JobRepository>((ref) {

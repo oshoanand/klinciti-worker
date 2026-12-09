@@ -1,5 +1,39 @@
 typedef JsonMap = Map<String, dynamic>;
 
+String? _firstNonEmpty(List<dynamic> values) {
+  for (final value in values) {
+    if (value == null) continue;
+    final trimmed = value.toString().trim();
+    if (trimmed.isNotEmpty) return trimmed;
+  }
+  return null;
+}
+
+String? _parseVerifiedTimestamp(List<dynamic> values) {
+  for (final value in values) {
+    if (value == null || value == false) continue;
+    if (value == true) return 'true';
+    final trimmed = value.toString().trim();
+    if (trimmed.isNotEmpty && trimmed.toLowerCase() != 'false') {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+bool _parseBool(List<dynamic> values) {
+  for (final value in values) {
+    if (value is bool) return value;
+    if (value is num) return value != 0;
+    if (value is String) {
+      final lower = value.trim().toLowerCase();
+      if (lower == 'true' || lower == '1') return true;
+      if (lower == 'false' || lower == '0') return false;
+    }
+  }
+  return false;
+}
+
 class AssignedCategoryItem {
   final String id;
   final String name;
@@ -15,16 +49,17 @@ class AssignedCategoryItem {
 
   factory AssignedCategoryItem.fromJson(JsonMap json) {
     return AssignedCategoryItem(
-      id: json['id']?.toString() ?? '',
-      name: json['name']?.toString() ?? '',
-      parentId: json['parent_id']?.toString() ?? json['parentId']?.toString(),
-      icon: json['icon']?.toString(),
+      id: _firstNonEmpty([json['id']]) ?? '',
+      name: _firstNonEmpty([json['name']]) ?? '',
+      parentId: _firstNonEmpty([json['parent_id'], json['parentId']]),
+      icon: _firstNonEmpty([json['icon']]),
     );
   }
 }
 
 class WorkerProfileModel {
   final String id;
+  final String? workerProfileId;
   final String? name;
   final String? firstName;
   final String? lastName;
@@ -61,6 +96,7 @@ class WorkerProfileModel {
 
   const WorkerProfileModel({
     required this.id,
+    this.workerProfileId,
     this.name,
     this.firstName,
     this.lastName,
@@ -92,91 +128,118 @@ class WorkerProfileModel {
     this.categoryIds = const [],
   });
 
+  bool get isEmailVerified =>
+      emailVerified != null && emailVerified!.trim().isNotEmpty;
+
+  bool get isMobileVerified =>
+      mobileVerified != null && mobileVerified!.trim().isNotEmpty;
+
   factory WorkerProfileModel.fromJson(JsonMap rawJson) {
     // Unwrap `{ data: { ... } }` if backend wraps the response
     final JsonMap json = (rawJson['data'] is Map)
         ? JsonMap.from(rawJson['data'] as Map)
         : rawJson;
 
-    final rawCats = (json['categories'] as List<dynamic>?) ?? const [];
+    final rawCats = json['categories'] is List
+        ? json['categories'] as List<dynamic>
+        : const <dynamic>[];
     final parsedCats = rawCats
         .whereType()
         .map((c) => AssignedCategoryItem.fromJson(JsonMap.from(c)))
+        .where((c) => c.id.isNotEmpty)
         .toList();
 
     final rawCatIdsList = json['categoryIds'] ?? json['category_ids'];
-    final List<String> rawCatIds = rawCatIdsList is List
-        ? rawCatIdsList.map((e) => e.toString()).toList()
-        : parsedCats.map((c) => c.id).toList();
+    final List<String> parsedCatIds = rawCatIdsList is List
+        ? rawCatIdsList
+              .where((e) => e != null)
+              .map((e) => e.toString().trim())
+              .where((id) => id.isNotEmpty)
+              .toSet()
+              .toList()
+        : parsedCats.map((c) => c.id).toSet().toList();
 
     // Safely parse experience whether String, num, or List
     String? parsedExperience;
     final rawExp = json['experience'];
     if (rawExp is List) {
       parsedExperience = rawExp.isNotEmpty
-          ? rawExp.first.toString().trim()
+          ? _firstNonEmpty([rawExp.first])
           : null;
-    } else if (rawExp != null) {
-      parsedExperience = rawExp.toString().trim();
+    } else {
+      parsedExperience = _firstNonEmpty([rawExp]);
     }
 
     final rawLegalType =
-        (json['legal_type'] ?? json['legalType'] ?? 'SELF_EMPLOYED')
-            .toString()
+        (_firstNonEmpty([json['legal_type'], json['legalType']]) ??
+                'SELF_EMPLOYED')
             .toUpperCase();
 
     return WorkerProfileModel(
-      id: json['id']?.toString() ?? json['user_id']?.toString() ?? '',
-      name: json['name']?.toString(),
-      firstName:
-          json['first_name']?.toString() ?? json['firstName']?.toString(),
-      lastName: json['last_name']?.toString() ?? json['lastName']?.toString(),
-      middleName:
-          json['middle_name']?.toString() ?? json['middleName']?.toString(),
-      email: json['email']?.toString(),
-      mobile: json['mobile']?.toString(),
-      emailVerified:
-          json['email_verified']?.toString() ??
-          json['emailVerified']?.toString(),
-      mobileVerified:
-          json['mobile_verified']?.toString() ??
-          json['mobileVerified']?.toString(),
-      image: (json['image'] ?? json['photo'] ?? json['avatarUrl'])?.toString(),
-      backgroundImage:
-          json['background_image']?.toString() ??
-          json['backgroundImage']?.toString(),
+      id: _firstNonEmpty([json['id'], json['user_id'], json['userId']]) ?? '',
+      workerProfileId: _firstNonEmpty([
+        json['workerProfileId'],
+        json['worker_profile_id'],
+      ]),
+      name: _firstNonEmpty([json['name']]),
+      firstName: _firstNonEmpty([json['first_name'], json['firstName']]),
+      lastName: _firstNonEmpty([json['last_name'], json['lastName']]),
+      middleName: _firstNonEmpty([json['middle_name'], json['middleName']]),
+      email: _firstNonEmpty([json['email']])?.toLowerCase(),
+      mobile: _firstNonEmpty([json['mobile']]),
+      emailVerified: _parseVerifiedTimestamp([
+        json['email_verified'],
+        json['emailVerified'],
+      ]),
+      mobileVerified: _parseVerifiedTimestamp([
+        json['mobile_verified'],
+        json['mobileVerified'],
+      ]),
+      image: _firstNonEmpty([json['image'], json['photo'], json['avatarUrl']]),
+      backgroundImage: _firstNonEmpty([
+        json['background_image'],
+        json['backgroundImage'],
+      ]),
 
       // Legal & Banking
       legalType: (rawLegalType == 'IP' || rawLegalType == 'OOO')
           ? rawLegalType
           : 'SELF_EMPLOYED',
-      inn: (json['inn'] ?? json['tax_id'] ?? json['taxId'])?.toString(),
-      companyName: (json['company_name'] ?? json['companyName'])?.toString(),
-      bankName: (json['bank_name'] ?? json['bankName'])?.toString(),
-      bankBik: (json['bank_bik'] ?? json['bankBik'])?.toString(),
-      checkingAccount: (json['checking_account'] ?? json['checkingAccount'])
-          ?.toString(),
-      correspondentAccount:
-          (json['correspondent_account'] ?? json['correspondentAccount'])
-              ?.toString(),
-      taxId: (json['tax_id'] ?? json['taxId'])?.toString(),
-      payoutDetails: (json['payout_details'] ?? json['payoutDetails'])
-          ?.toString(),
+      inn: _firstNonEmpty([json['inn'], json['tax_id'], json['taxId']]),
+      companyName: _firstNonEmpty([json['company_name'], json['companyName']]),
+      bankName: _firstNonEmpty([json['bank_name'], json['bankName']]),
+      bankBik: _firstNonEmpty([json['bank_bik'], json['bankBik']]),
+      checkingAccount: _firstNonEmpty([
+        json['checking_account'],
+        json['checkingAccount'],
+      ]),
+      correspondentAccount: _firstNonEmpty([
+        json['correspondent_account'],
+        json['correspondentAccount'],
+      ]),
+      taxId: _firstNonEmpty([json['tax_id'], json['taxId']]),
+      payoutDetails: _firstNonEmpty([
+        json['payout_details'],
+        json['payoutDetails'],
+      ]),
 
       // Professional & Vehicle
-      city: json['city']?.toString(),
-      address: json['address']?.toString(),
-      gender: json['gender']?.toString(),
+      city: _firstNonEmpty([json['city']]),
+      address: _firstNonEmpty([json['address']]),
+      gender: _firstNonEmpty([json['gender']])?.toUpperCase(),
       experience: parsedExperience,
-      description: json['description']?.toString(),
-      hasVehicle: json['has_vehicle'] == true || json['hasVehicle'] == true,
-      vehicleModel:
-          json['vehicle_model']?.toString() ?? json['vehicleModel']?.toString(),
-      vehicleNumber:
-          json['vehicle_number']?.toString() ??
-          json['vehicleNumber']?.toString(),
+      description: _firstNonEmpty([json['description']]),
+      hasVehicle: _parseBool([json['has_vehicle'], json['hasVehicle']]),
+      vehicleModel: _firstNonEmpty([
+        json['vehicle_model'],
+        json['vehicleModel'],
+      ]),
+      vehicleNumber: _firstNonEmpty([
+        json['vehicle_number'],
+        json['vehicleNumber'],
+      ]),
       categories: parsedCats,
-      categoryIds: rawCatIds,
+      categoryIds: parsedCatIds,
     );
   }
 }

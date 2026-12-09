@@ -1,12 +1,44 @@
 typedef JsonMap = Map<String, dynamic>;
 
+String? _firstNonEmpty(List<dynamic> values) {
+  for (final value in values) {
+    if (value == null) continue;
+    final trimmed = value.toString().trim();
+    if (trimmed.isNotEmpty) return trimmed;
+  }
+  return null;
+}
+
+bool _parseBool(dynamic value, {required bool fallback}) {
+  if (value == null) return fallback;
+  if (value is bool) return value;
+  if (value is num) return value != 0;
+  final lower = value.toString().trim().toLowerCase();
+  if (lower == 'true' || lower == '1') return true;
+  if (lower == 'false' || lower == '0') return false;
+  return fallback;
+}
+
+double _parseDouble(dynamic value, {double fallback = 0.0}) {
+  if (value == null) return fallback;
+  if (value is num) return value.toDouble();
+  final normalized = value
+      .toString()
+      .replaceAll(' ', '')
+      .replaceAll(',', '.')
+      .trim();
+  return double.tryParse(normalized) ?? fallback;
+}
+
 class LinkedCardModel {
   final String id;
   final String roleContext; // 'CUSTOMER' | 'WORKER'
   final String provider; // 'TINKOFF_EACQ' | 'TINKOFF_E2C'
+  final String? token; // Bank CardId (`saved_payment_methods.token`)
+  final String? rebillId; // T-Bank recurring RebillId (`rebill_id`)
   final String cardMask; // e.g. '430000******0777'
   final String? cardType; // 'MIR' | 'VISA' | 'MASTERCARD'
-  final String? expDate; // e.g. '1228'
+  final String? expDate; // e.g. '1228' or '12/28'
   final bool isDefault;
   final bool isActive;
 
@@ -14,6 +46,8 @@ class LinkedCardModel {
     required this.id,
     required this.roleContext,
     required this.provider,
+    this.token,
+    this.rebillId,
     required this.cardMask,
     this.cardType,
     this.expDate,
@@ -21,13 +55,20 @@ class LinkedCardModel {
     this.isActive = true,
   });
 
+  bool get isPaymentCard => provider.toUpperCase() == 'TINKOFF_EACQ';
+  bool get isPayoutCard => provider.toUpperCase() == 'TINKOFF_E2C';
+  bool get supportsOneTapCharge =>
+      rebillId != null && rebillId!.trim().isNotEmpty;
+
   /// Formats '1228' into '12/28' for clean display
   String get formattedExpDate {
-    final raw = expDate?.replaceAll(RegExp(r'\D'), '') ?? '';
-    if (raw.length == 4) {
-      return '${raw.substring(0, 2)}/${raw.substring(2)}';
+    final clean = expDate?.trim() ?? '';
+    if (clean.isEmpty) return '';
+    final digits = clean.replaceAll(RegExp(r'\D'), '');
+    if (digits.length == 4) {
+      return '${digits.substring(0, 2)}/${digits.substring(2)}';
     }
-    return expDate ?? '';
+    return clean;
   }
 
   /// Extracts last 4 digits for compact display
@@ -36,21 +77,45 @@ class LinkedCardModel {
     if (digits.length >= 4) {
       return digits.substring(digits.length - 4);
     }
-    return cardMask;
+    return cardMask.trim();
+  }
+
+  String get displayPan {
+    final tail = lastFour;
+    if (tail.length == 4) return '•••• $tail';
+    return cardMask.trim().isNotEmpty ? cardMask.trim() : 'Банковская карта';
   }
 
   factory LinkedCardModel.fromJson(JsonMap json) {
     return LinkedCardModel(
-      id: (json['id'] ?? '').toString(),
-      roleContext: (json['role_context'] ?? json['roleContext'] ?? 'CUSTOMER')
-          .toString()
+      id: _firstNonEmpty([json['id']]) ?? '',
+      roleContext:
+          (_firstNonEmpty([json['role_context'], json['roleContext']]) ??
+                  'CUSTOMER')
+              .toUpperCase(),
+      provider: (_firstNonEmpty([json['provider']]) ?? 'TINKOFF_EACQ')
           .toUpperCase(),
-      provider: (json['provider'] ?? 'TINKOFF_EACQ').toString(),
-      cardMask: (json['card_mask'] ?? json['cardMask'] ?? '').toString(),
-      cardType: (json['card_type'] ?? json['cardType'])?.toString(),
-      expDate: (json['exp_date'] ?? json['expDate'])?.toString(),
-      isDefault: json['is_default'] == true || json['isDefault'] == true,
-      isActive: json['is_active'] != false && json['isActive'] != false,
+      token: _firstNonEmpty([json['token'], json['card_id'], json['cardId']]),
+      rebillId: _firstNonEmpty([json['rebill_id'], json['rebillId']]),
+      cardMask:
+          _firstNonEmpty([
+            json['card_mask'],
+            json['cardMask'],
+            json['pan'],
+            json['masked_pan'],
+          ]) ??
+          '',
+      cardType: _firstNonEmpty([json['card_type'], json['cardType']])
+          ?.toUpperCase(),
+      expDate: _firstNonEmpty([json['exp_date'], json['expDate']]),
+      isDefault: _parseBool(
+        json['is_default'] ?? json['isDefault'],
+        fallback: false,
+      ),
+      isActive: _parseBool(
+        json['is_active'] ?? json['isActive'],
+        fallback: true,
+      ),
     );
   }
 }
@@ -59,19 +124,43 @@ class CardLinkInitResult {
   final String paymentUrl;
   final String requestKey;
   final String customerKey;
+  final String? provider; // 'TINKOFF_EACQ' | 'TINKOFF_E2C'
+  final String? purpose; // 'PAYMENT' | 'PAYOUT'
 
   const CardLinkInitResult({
     required this.paymentUrl,
     required this.requestKey,
     required this.customerKey,
+    this.provider,
+    this.purpose,
   });
 
   factory CardLinkInitResult.fromJson(JsonMap raw) {
     final json = raw['data'] is Map ? JsonMap.from(raw['data'] as Map) : raw;
     return CardLinkInitResult(
-      paymentUrl: (json['paymentUrl'] ?? '').toString(),
-      requestKey: (json['requestKey'] ?? '').toString(),
-      customerKey: (json['customerKey'] ?? '').toString(),
+      paymentUrl:
+          _firstNonEmpty([
+            json['paymentUrl'],
+            json['payment_url'],
+            json['PaymentURL'],
+          ]) ??
+          '',
+      requestKey:
+          _firstNonEmpty([
+            json['requestKey'],
+            json['request_key'],
+            json['RequestKey'],
+          ]) ??
+          '',
+      customerKey:
+          _firstNonEmpty([
+            json['customerKey'],
+            json['customer_key'],
+            json['CustomerKey'],
+          ]) ??
+          '',
+      provider: _firstNonEmpty([json['provider']])?.toUpperCase(),
+      purpose: _firstNonEmpty([json['purpose']])?.toUpperCase(),
     );
   }
 }
@@ -98,14 +187,22 @@ class B2BInvoiceResult {
   factory B2BInvoiceResult.fromJson(JsonMap raw) {
     final json = raw['data'] is Map ? JsonMap.from(raw['data'] as Map) : raw;
     return B2BInvoiceResult(
-      paymentId: (json['paymentId'] ?? '').toString(),
-      invoiceNumber: (json['invoiceNumber'] ?? '').toString(),
-      invoiceId: (json['invoiceId'] ?? '').toString(),
-      pdfUrl: (json['pdfUrl'] ?? '').toString(),
-      dueDate: (json['dueDate'] ?? '').toString(),
-      totalRub: double.tryParse((json['totalRub'] ?? '0').toString()) ?? 0.0,
-      commissionRub:
-          double.tryParse((json['commissionRub'] ?? '0').toString()) ?? 0.0,
+      paymentId: _firstNonEmpty([json['paymentId'], json['payment_id']]) ?? '',
+      invoiceNumber:
+          _firstNonEmpty([json['invoiceNumber'], json['invoice_number']]) ?? '',
+      invoiceId: _firstNonEmpty([json['invoiceId'], json['invoice_id']]) ?? '',
+      pdfUrl:
+          _firstNonEmpty([
+            json['pdfUrl'],
+            json['pdf_url'],
+            json['invoice_pdf_url'],
+          ]) ??
+          '',
+      dueDate: _firstNonEmpty([json['dueDate'], json['due_date']]) ?? '',
+      totalRub: _parseDouble(json['totalRub'] ?? json['total_rub']),
+      commissionRub: _parseDouble(
+        json['commissionRub'] ?? json['commission_rub'],
+      ),
     );
   }
 }
@@ -113,9 +210,10 @@ class B2BInvoiceResult {
 class WorkerTransactionModel {
   final String id;
   final String paymentId;
+  final String? providerTxId;
   final String? jobId;
   final String? jobDescription;
-  final String type; // 'PAYOUT' | 'COMMISSION' | 'REFUND'
+  final String type; // 'PAYOUT' | 'COMMISSION' | 'REFUND' | ...
   final String direction; // 'INCOMING' | 'OUTGOING'
   final double amount;
   final String currency;
@@ -127,6 +225,7 @@ class WorkerTransactionModel {
   const WorkerTransactionModel({
     required this.id,
     required this.paymentId,
+    this.providerTxId,
     this.jobId,
     this.jobDescription,
     required this.type,
@@ -142,42 +241,58 @@ class WorkerTransactionModel {
   bool get isIncoming => direction == 'INCOMING';
 
   String get title {
-    switch (type.toUpperCase()) {
+    switch (type.trim().toUpperCase()) {
       case 'PAYOUT':
         return 'Выплата за заказ';
       case 'COMMISSION':
         return 'Комиссия сервиса Klinciti';
       case 'REFUND':
         return 'Возврат средств клиенту';
+      case 'WALLET_TOPUP':
+        return 'Пополнение кошелька';
+      case 'DEBT_SETTLEMENT':
+        return 'Погашение задолженности';
       default:
-        return 'Операция по счету';
+        return 'Операция по счёту';
     }
   }
 
   factory WorkerTransactionModel.fromJson(JsonMap json) {
-    final typeStr = (json['type'] ?? '').toString().toUpperCase();
+    final typeStr = (_firstNonEmpty([json['type']]) ?? '').toUpperCase();
     final dirStr =
-        (json['direction'] ?? (typeStr == 'PAYOUT' ? 'INCOMING' : 'OUTGOING'))
-            .toString()
+        (_firstNonEmpty([json['direction']]) ??
+                (typeStr == 'PAYOUT' || typeStr == 'WALLET_TOPUP'
+                    ? 'INCOMING'
+                    : 'OUTGOING'))
             .toUpperCase();
+    final createdRaw = _firstNonEmpty([json['created_at'], json['createdAt']]);
 
     return WorkerTransactionModel(
-      id: (json['id'] ?? '').toString(),
-      paymentId: (json['payment_id'] ?? json['paymentId'] ?? '').toString(),
-      jobId: (json['job_id'] ?? json['jobId'])?.toString(),
-      jobDescription: (json['job_description'] ?? json['jobDescription'])
-          ?.toString(),
+      id: _firstNonEmpty([json['id']]) ?? '',
+      paymentId: _firstNonEmpty([json['payment_id'], json['paymentId']]) ?? '',
+      providerTxId: _firstNonEmpty([
+        json['provider_tx_id'],
+        json['providerTxId'],
+      ]),
+      jobId: _firstNonEmpty([json['job_id'], json['jobId']]),
+      jobDescription: _firstNonEmpty([
+        json['job_description'],
+        json['jobDescription'],
+      ]),
       type: typeStr,
       direction: dirStr,
-      amount: double.tryParse((json['amount'] ?? '0').toString()) ?? 0.0,
-      currency: (json['currency'] ?? 'RUB').toString(),
-      status: (json['status'] ?? 'PENDING').toString().toUpperCase(),
-      paymentMethod: (json['payment_method'] ?? json['paymentMethod'])
-          ?.toString(),
-      errorMessage: (json['error_message'] ?? json['errorMessage'])?.toString(),
-      createdAt: json['created_at'] != null
-          ? DateTime.tryParse(json['created_at'].toString())
-          : null,
+      amount: _parseDouble(json['amount']),
+      currency: (_firstNonEmpty([json['currency']]) ?? 'RUB').toUpperCase(),
+      status: (_firstNonEmpty([json['status']]) ?? 'PENDING').toUpperCase(),
+      paymentMethod: _firstNonEmpty([
+        json['payment_method'],
+        json['paymentMethod'],
+      ])?.toUpperCase(),
+      errorMessage: _firstNonEmpty([
+        json['error_message'],
+        json['errorMessage'],
+      ]),
+      createdAt: createdRaw != null ? DateTime.tryParse(createdRaw) : null,
     );
   }
 }

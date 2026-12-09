@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/network/api_exceptions.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../data/job_model.dart';
 import '../data/job_repository.dart';
@@ -10,7 +11,9 @@ import '../data/job_repository.dart';
 bool _watchActiveWorkerSession(Ref ref) {
   final isAuthenticated = ref.watch(isAuthenticatedProvider);
   final userId = ref.watch(
-    currentUserProvider.select((u) => u?['id']?.toString().trim()),
+    currentUserProvider.select(
+      (u) => (u?['id'] ?? u?['user_id'] ?? u?['userId'])?.toString().trim(),
+    ),
   );
   ref.watch(authSessionEpochProvider);
   return isAuthenticated && userId != null && userId.isNotEmpty;
@@ -70,16 +73,24 @@ class JobActionController extends StateNotifier<AsyncValue<void>> {
   Future<bool> _runAction(String jobId, Future<void> Function() action) async {
     if (state.isLoading) return false;
 
+    final startEpoch = _ref.read(authSessionEpochProvider);
+
     // Keep provider alive until upload/mutation + invalidations complete
     final keepAliveLink = _ref.keepAlive();
     state = const AsyncValue.loading();
     try {
       await action();
-      _refreshAll(jobId);
-      if (mounted) state = const AsyncValue.data(null);
+      final sameSession =
+          mounted && _ref.read(authSessionEpochProvider) == startEpoch;
+      if (sameSession) {
+        _refreshAll(jobId);
+        state = const AsyncValue.data(null);
+      }
       return true;
     } catch (e, st) {
-      if (mounted) state = AsyncValue.error(e, st);
+      if (mounted && _ref.read(authSessionEpochProvider) == startEpoch) {
+        state = AsyncValue.error(e, st);
+      }
       return false;
     } finally {
       keepAliveLink.close();
@@ -111,9 +122,16 @@ class JobActionController extends StateNotifier<AsyncValue<void>> {
     String? commentary,
   }) {
     return _runAction(jobId, () async {
-      final uploadedUrls = await Future.wait(
-        localPhotos.map((file) => _repo.uploadCompletionPhoto(file, jobId)),
-      );
+      if (localPhotos.isEmpty) {
+        throw ApiException('Прикрепите хотя бы одно фото выполненной работы');
+      }
+
+      // Upload sequentially to avoid native image-compression OOM spikes on mobile
+      final uploadedUrls = <String>[];
+      for (final file in localPhotos) {
+        final url = await _repo.uploadCompletionPhoto(file, jobId);
+        uploadedUrls.add(url);
+      }
 
       await _repo.completeJob(
         jobId: jobId,
